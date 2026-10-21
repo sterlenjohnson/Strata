@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/expert_io.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
@@ -632,6 +633,13 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         ? detail::cache_complement_blob_or_fallback(index, complement_offsets_, complement_host_, mapped_fallback)
         : mapped_fallback;
     if (result != nullptr) ++reads_;
+    if (std::getenv("STRATA_DBG_BLOB") != nullptr && reads_ < 8) {
+        std::fprintf(stderr, "strata dbg: blob l%lld e%lld ready=%d host=%p off=%llu mapped=%p -> %p pinned=%d\n",
+                     (long long) layer, (long long) expert, (int) complement_ready_, (const void*) complement_host_,
+                     (unsigned long long) (index < complement_offsets_.size() ? complement_offsets_[index] : 0ull),
+                     (const void*) mapped_fallback, (const void*) result, (int) pinned(layer, expert));
+        std::fflush(stderr);
+    }
     return result;
 }
 
@@ -929,8 +937,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.cache_refused;
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
-                const uint8_t* b = d.src->blob(d.layers, e);
-                if (b == nullptr) {
+                const uint8_t* sl[3] = {nullptr, nullptr, nullptr};
+                // STRATA_NO_SLICE_VIEW: the A/B arm, which reassembles a blob per token the way mapped experts did
+                static const bool slice_view = std::getenv("STRATA_NO_SLICE_VIEW") == nullptr;
+                const bool in_place = native && slice_view && d.src->slices(d.layers, e, sl);
+                const uint8_t* b = in_place ? nullptr : d.src->blob(d.layers, e);
+                if (!in_place && b == nullptr) {
                     d.failed = true;
                     d.fail = "the expert source could not produce a blob";
                     d.fail_layer = d.layers;
@@ -941,6 +953,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 jo = (int16_t) njobs++;
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
+                for (int r = 0; r < 3; ++r) nj.nslice[r] = sl[r];
                 nj.nt = 0;
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
@@ -985,6 +998,15 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     if (phase == HitPhase::Launch) {
         d.decided = false;
         d.hit_pending = false;
+        if (d.layers < 3) {
+            std::fprintf(stderr, "strata dbg: hit path layer %lld: ready=%d cache=%p base=%p parts=%p out=%p mixed=%p "
+                         "scratch=%p q8=%p scale=%p slot=%p dst=%p ids=%p k=%lld\n", (long long) d.layers,
+                         (int) d.hits_ready(), (const void*) d.cache, (const void*) d.cache_base, (const void*) d.parts_out,
+                         (const void*) d.hit_out, (const void*) d.mixed, (const void*) d.hit_scratch,
+                         (const void*) d.x_q8_0_hit, (const void*) d.x_q8_0_hit_scale, (const void*) d.d_slot,
+                         (const void*) d.d_dst, (const void*) ids, (long long) k);
+            std::fflush(stderr);
+        }
         if (!d.hits_ready() || ids == nullptr || k <= 0) return;
         if ((int64_t) d.is_hit.size() < k) d.is_hit.resize((size_t) k);
 
@@ -1064,6 +1086,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             strata::kernels::moe_hit_grouped_s2(d.cache_base, d.d_slot, d.d_dst, d.n_hits, d.cache_blob,
                 d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);
         d.hit_pending = true;
+        ++d.hit_launched;
         if (d.hit_done != nullptr) cudaEventRecord((cudaEvent_t) d.hit_done, cs);
         // The A/B arm: ONE driver entry here, and nothing else changes.  If the work was waiting for the host
         // to enter the driver, this is what lets it start while the pool runs.
@@ -1084,6 +1107,393 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     strata::kernels::add_inplace(d.parts_out, d.hit_out, d.parts_elems, cs);
 }
 
+// ================================ THE MAPPED NATIVE PACK ================================
+
+NativeMappedExpertSource::~NativeMappedExpertSource() { close(); }
+
+bool NativeMappedExpertSource::open(const std::string& native_gguf, int64_t n_layers, int64_t n_expert,
+                                    std::string& err) {
+    close();
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || lay.n_layers != n_layers || lay.n_expert != n_expert) {
+        err = "NativeMappedExpertSource: the expert layout is not this native pack's";
+        return false;
+    }
+    if (lay.gguf_off.size() != (size_t) (3 * n_layers) || lay.fmt.size() != (size_t) n_layers) {
+        err = "NativeMappedExpertSource: the layout carries no GGUF slice offsets";
+        return false;
+    }
+    n_layers_ = n_layers;
+    n_expert_ = n_expert;
+    // a layer's tensors may sit in another shard of the model (native_experts.txt v3), named beside --native
+    const size_t cut = native_gguf.find_last_of("/\\");
+    const std::string dir = cut == std::string::npos ? std::string() : native_gguf.substr(0, cut + 1);
+    auto mapping_of = [&](const std::string& name, int64_t& index) -> bool {
+        const std::string path = name.empty() ? native_gguf : dir + name;
+        for (size_t i = 0; i < maps_.size(); ++i)
+            if (maps_[i].path == path) { index = (int64_t) i; return true; }
+        Map m;
+        m.path = path;
+#if defined(_WIN32)
+        const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        std::vector<wchar_t> wpath((size_t) (wide > 0 ? wide : 1));
+        if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wide);
+        // no FILE_FLAG_RANDOM_ACCESS: every byte read here is read again on the next token
+        HANDLE f = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) { err = "NativeMappedExpertSource: cannot open " + path; return false; }
+        LARGE_INTEGER sz{};
+        if (!GetFileSizeEx(f, &sz) || sz.QuadPart <= 0) {
+            CloseHandle(f);
+            err = "NativeMappedExpertSource: cannot size " + path;
+            return false;
+        }
+        HANDLE h = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (h == nullptr) {
+            CloseHandle(f);
+            err = "NativeMappedExpertSource: CreateFileMapping failed on " + path;
+            return false;
+        }
+        void* view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+        if (view == nullptr) {
+            CloseHandle(h);
+            CloseHandle(f);
+            err = "NativeMappedExpertSource: MapViewOfFile failed on " + path;
+            return false;
+        }
+        m.file = f;
+        m.mapping = h;
+        m.base = (const uint8_t*) view;
+        m.bytes = (uint64_t) sz.QuadPart;
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) { err = "NativeMappedExpertSource: cannot open " + path; return false; }
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+            ::close(fd);
+            err = "NativeMappedExpertSource: cannot size " + path;
+            return false;
+        }
+        void* view = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        if (view == MAP_FAILED) {
+            ::close(fd);
+            err = "NativeMappedExpertSource: mmap failed on " + path;
+            return false;
+        }
+        m.fd = fd;
+        m.base = (const uint8_t*) view;
+        m.bytes = (uint64_t) st.st_size;
+#endif
+        mapped_bytes_ += m.bytes;
+        maps_.push_back(std::move(m));
+        index = (int64_t) maps_.size() - 1;
+        return true;
+    };
+    slices_.assign((size_t) (3 * n_layers), Slice{});
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const strata::kernels::cpu::NativeFmt& fm = lay.fmt[(size_t) l];
+        const uint64_t blob = lay.bytes[(size_t) l];
+        if (blob == 0 || fm.up_off == 0 || fm.down_off == 0 || fm.down_off >= blob || blob - fm.down_off == 0) {
+            err = "NativeMappedExpertSource: the native format is invalid at layer " + std::to_string(l);
+            close();
+            return false;
+        }
+        // the same three slices, in the same places, that `load_experts_gguf` copies into an arena blob
+        const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+        const uint64_t at[3] = {0, fm.up_off, fm.down_off};
+        // a single name in native_experts.txt applies to all three tensors: test the layer's own name, not just
+        // whether the array exists (a shard-2 layer would otherwise fall back to the --native shard at its offsets)
+        const std::string* names[3] = {&lay.gguf_file[(size_t) l], &lay.gguf_file[(size_t) l],
+                                       &lay.gguf_file[(size_t) l]};
+        if (!lay.gguf_file_up.empty() && !lay.gguf_file_up[(size_t) l].empty()) names[1] = &lay.gguf_file_up[(size_t) l];
+        if (!lay.gguf_file_down.empty() && !lay.gguf_file_down[(size_t) l].empty())
+            names[2] = &lay.gguf_file_down[(size_t) l];
+        for (int r = 0; r < 3; ++r) {
+            int64_t index = 0;
+            if (!mapping_of(*names[r], index)) { close(); return false; }
+            const Map& m = maps_[(size_t) index];
+            const uint64_t off = lay.gguf_off[(size_t) (3 * l + r)];
+            if (per[r] > m.bytes || off > m.bytes || per[r] * (uint64_t) n_expert > m.bytes - off) {
+                // a short shard would fault at the END of a long sequence instead of here
+                err = "NativeMappedExpertSource: layer " + std::to_string(l) + " tensor " + std::to_string(r) +
+                      " does not fit " + m.path;
+                close();
+                return false;
+            }
+            Slice& s = slices_[(size_t) (3 * l + r)];
+            s.base = m.base + off;
+            s.per_expert = per[r];
+            s.at = at[r];
+        }
+    }
+    return true;
+}
+
+// The readahead the prompt path needs: the experts of a layer, read ahead in one go, so the copy engine's source
+// is a queue of full-speed reads instead of single pages.  The file offset of a slice is its distance from the
+// shard's mapping base.
+
+
+// Read this layer's experts into the page cache, ahead of the copy.  The shards are 70.75 GiB and the guest has
+// ~42 GB free, so the prompt path's 38.8 GB per chunk does not fit: without a readahead the kernel serves it as
+// 4 KB faults at queue depth 1 (the disk at 48 % busy moving 56 MB/s, where it can do 3.1 GB/s).  The file offset
+// of a slice is its distance from the shard's mapping base.
+void NativeMappedExpertSource::advise_layer(int64_t layer) {
+#if !defined(_WIN32)
+    if (layer < 0 || layer >= n_layers_ || maps_.empty()) return;
+    for (int r = 0; r < 3; ++r) {
+        const Slice& s = slices_[(size_t) (3 * layer + r)];
+        if (s.base == nullptr) continue;
+        for (const Map& m : maps_) {
+            if (m.base == nullptr || m.fd < 0) continue;
+            if (s.base < m.base || s.base >= m.base + m.bytes) continue;
+            const uint64_t off = (uint64_t) (s.base - m.base);
+            const uint64_t len = s.per_expert * (uint64_t) n_expert_;
+            if (len == 0 || off > m.bytes || len > m.bytes - off) break;
+            (void) posix_fadvise(m.fd, (off_t) off, (off_t) len, POSIX_FADV_WILLNEED);
+            break;
+        }
+    }
+#endif
+}
+
+
+// The expert's blob, read straight from the shard with pread into the caller's buffer.  The three tensors are
+// three reads of one expert each (the gate/up pair share a tensor size), and the destination offsets are the ones
+// the blob layout uses.  A buffered pread still hits the page cache when the expert is already there.
+bool NativeMappedExpertSource::read_into(int64_t layer, int64_t expert, uint8_t* dst, size_t bytes) {
+#if !defined(_WIN32)
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    // a tiered layer: the arena's copy of the three tensors, assembled into the blob's layout
+    if (layer < (int64_t) tier_layer_.size() && tier_layer_[(size_t) layer] != nullptr) {
+        uint64_t off = 0;
+        for (int r = 0; r < 3; ++r) {
+            const Slice& sl = slices_[(size_t) (3 * layer + r)];
+            if ((size_t) sl.at + (size_t) sl.per_expert > bytes) return false;
+            std::memcpy(dst + sl.at, tier_layer_[(size_t) layer] + off + (uint64_t) expert * sl.per_expert,
+                        (size_t) sl.per_expert);
+            off += sl.per_expert * (uint64_t) n_expert_;
+        }
+        return true;
+    }
+    for (int r = 0; r < 3; ++r) {
+        const Slice& s = slices_[(size_t) (3 * layer + r)];
+        if (s.base == nullptr || s.per_expert == 0) return false;
+        if ((size_t) s.at + (size_t) s.per_expert > bytes) return false;
+        for (const Map& m : maps_) {
+            if (m.base == nullptr || m.fd < 0) continue;
+            if (s.base < m.base || s.base >= m.base + m.bytes) continue;
+            const uint64_t off = (uint64_t) (s.base - m.base) + (uint64_t) expert * s.per_expert;
+            if (off > m.bytes || s.per_expert > m.bytes - off) break;
+            const ssize_t got = pread(m.fd, dst + s.at, (size_t) s.per_expert, (off_t) off);
+            if (got != (ssize_t) s.per_expert) return false;
+            break;
+        }
+    }
+    return true;
+#else
+    (void) layer; (void) expert; (void) dst; (void) bytes;
+    return false;
+#endif
+}
+
+
+// One expert's blob, read from the shard with pread (three reads, one per tensor).  The destination offsets are
+// the blob layout's, so the bytes land exactly where the dequant expects them.
+bool NativeMappedExpertSource::read_expert_bytes(int64_t layer, int64_t expert, uint8_t* dst) {
+#if !defined(_WIN32)
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    for (int r = 0; r < 3; ++r) {
+        const Slice& s = slices_[(size_t) (3 * layer + r)];
+        if (s.base == nullptr || s.per_expert == 0) return false;
+        for (const Map& m : maps_) {
+            if (m.base == nullptr || m.fd < 0) continue;
+            if (s.base < m.base || s.base >= m.base + m.bytes) continue;
+            const uint64_t off = (uint64_t) (s.base - m.base) + (uint64_t) expert * s.per_expert;
+            if (off > m.bytes || s.per_expert > m.bytes - off) break;
+            const ssize_t got = pread(m.fd, dst + s.at, (size_t) s.per_expert, (off_t) off);
+            if (got != (ssize_t) s.per_expert) return false;
+            break;
+        }
+    }
+    return true;
+#else
+    (void) layer; (void) expert; (void) dst;
+    return false;
+#endif
+}
+
+// The RAM tier: the profile's hottest CPU-side experts, read once into ordinary RAM.  The prompt path reads the
+// whole expert set per chunk and the page cache cannot hold it, so without a tier those bytes come off the disk
+// again and again; with it, the hottest ones are served from RAM.
+bool NativeMappedExpertSource::build_tier(const std::vector<std::pair<int32_t, int32_t>>& ranked, size_t skip,
+                                          uint64_t budget_bytes, std::string& err) {
+    err.clear();
+    if (budget_bytes == 0) return true;
+    if (maps_.empty()) {
+        err = "NativeMappedExpertSource: the expert tier needs the mapped shards";
+        return false;
+    }
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    // the layers, hottest first: the profile's pairs after the GPU's share, counted per layer
+    std::vector<std::pair<int64_t, int64_t>> per_layer;
+    for (size_t i = skip; i < ranked.size(); ++i) {
+        const int64_t l = ranked[i].first;
+        if (l < 0 || l >= n_layers_) continue;
+        bool seen = false;
+        for (auto& pl : per_layer)
+            if (pl.first == l) { ++pl.second; seen = true; break; }
+        if (!seen) per_layer.emplace_back(l, 1);
+    }
+    std::sort(per_layer.begin(), per_layer.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    // the arena: page-locked, so it does not come out of the page cache the decode depends on
+    tier_capacity_ = (size_t) budget_bytes;
+    if (tier_ == nullptr || tier_alloc_ < tier_capacity_) {
+        if (tier_ != nullptr) {
+            if (tier_pinned_) (void) cudaFreeHost(tier_);
+            else std::free(tier_);
+            tier_ = nullptr;
+            tier_alloc_ = 0;
+        }
+        if (cudaHostAlloc((void**) &tier_, tier_capacity_, cudaHostAllocPortable) == cudaSuccess) {
+            tier_pinned_ = true;
+        } else {
+            (void) cudaGetLastError();
+            tier_ = (uint8_t*) std::malloc(tier_capacity_);
+            tier_pinned_ = false;
+            if (tier_ == nullptr) {
+                err = "NativeMappedExpertSource: cannot allocate the expert tier";
+                return false;
+            }
+        }
+        tier_alloc_ = tier_capacity_;
+    }
+    tier_index_.assign((size_t) (n_layers_ * n_expert_), -1);
+    tier_layer_.assign((size_t) n_layers_, nullptr);
+    tier_layer_bytes_.assign((size_t) n_layers_, 0);
+    uint64_t used = 0;
+    size_t count = 0;
+    for (const auto& pl : per_layer) {
+        const int64_t l = pl.first;
+        // the layer's three tensors, whole (the stride the native kernels expect)
+        uint64_t need = 0;
+        std::vector<uint8_t*> bases(3, nullptr);
+        std::vector<uint64_t> sizes(3, 0);
+        for (int r = 0; r < 3; ++r) {
+            const Slice& sl = slices_[(size_t) (3 * l + r)];
+            if (sl.base == nullptr || sl.per_expert == 0) { need = 0; break; }
+            sizes[(size_t) r] = sl.per_expert * (uint64_t) n_expert_;
+            need += sizes[(size_t) r];
+        }
+        if (need == 0 || used + need > tier_capacity_) continue;
+        // read the layer's three tensors into the arena
+        bool ok = true;
+        for (int r = 0; r < 3 && ok; ++r) {
+            const Slice& sl = slices_[(size_t) (3 * l + r)];
+            for (const Map& m : maps_) {
+                if (m.base == nullptr || m.fd < 0) continue;
+                if (sl.base < m.base || sl.base >= m.base + m.bytes) continue;
+                const uint64_t off = (uint64_t) (sl.base - m.base);
+                if (off > m.bytes || sizes[(size_t) r] > m.bytes - off) break;
+                // one read per tensor, straight into the arena
+                const ssize_t got = pread(m.fd, tier_ + used, (size_t) sizes[(size_t) r], (off_t) off);
+                if (got != (ssize_t) sizes[(size_t) r]) { ok = false; break; }
+                bases[(size_t) r] = tier_ + used;
+                used += sizes[(size_t) r];
+                break;
+            }
+            if (!ok || bases[(size_t) r] == nullptr) { ok = false; break; }
+        }
+        if (!ok) { used -= need; continue; }
+        tier_layer_[(size_t) l] = bases[0];
+        tier_layer_bytes_[(size_t) l] = need;
+        for (int64_t e = 0; e < n_expert_; ++e) tier_index_[(size_t) (l * n_expert_ + e)] = (int64_t) (used - need);
+        count += (size_t) n_expert_;
+    }
+    tier_bytes_ = used;
+    tier_count_ = count;
+    return true;
+}
+
+
+
+void NativeMappedExpertSource::close() {
+    for (Map& m : maps_) {
+#if defined(_WIN32)
+        if (m.base != nullptr) UnmapViewOfFile((LPCVOID) m.base);
+        if (m.mapping != nullptr) CloseHandle(m.mapping);
+        if (m.file != nullptr) CloseHandle(m.file);
+#else
+        if (m.base != nullptr) munmap((void*) m.base, (size_t) m.bytes);
+        if (m.fd >= 0) ::close(m.fd);
+#endif
+        m.base = nullptr;
+#if defined(_WIN32)
+        m.mapping = nullptr;
+        m.file = nullptr;
+#else
+        m.fd = -1;
+#endif
+    }
+    maps_.clear();
+    slices_.clear();
+    n_layers_ = 0;
+    n_expert_ = 0;
+    mapped_bytes_ = 0;
+    reads_ = 0;
+
+    if (tier_ != nullptr) {
+        if (tier_pinned_) (void) cudaFreeHost(tier_);
+        else std::free(tier_);
+        tier_ = nullptr;
+    }
+}
+
+const uint8_t* NativeMappedExpertSource::blob(int64_t layer, int64_t expert) {
+    if (maps_.empty() || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    // one ring per thread: the dispatcher fills its job array from one thread and the pool reads the blobs after
+    const size_t slot_bytes = (size_t) lay.max_blob;
+    thread_local std::vector<uint8_t> ring;
+    thread_local size_t next = 0;
+    if (ring.size() < slot_bytes * (size_t) kRing) {
+        ring.assign(slot_bytes * (size_t) kRing, 0);
+        next = 0;
+    }
+    uint8_t* dst = ring.data() + (next++ % (size_t) kRing) * slot_bytes;
+    const uint64_t expert_off = (uint64_t) expert;
+    for (int r = 0; r < 3; ++r) {
+        const Slice& s = slices_[(size_t) (3 * layer + r)];
+        std::memcpy(dst + s.at, s.base + expert_off * s.per_expert, (size_t) s.per_expert);
+    }
+    ++reads_;
+    return dst;
+}
+
+bool NativeMappedExpertSource::slices(int64_t layer, int64_t expert, const uint8_t* ptr[3]) {
+    if (maps_.empty() || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    const uint64_t expert_off = (uint64_t) expert;
+    // a tiered layer: the arena's copy, with the same stride (the decode reads it in place, from RAM)
+    if (layer < (int64_t) tier_layer_.size() && tier_layer_[(size_t) layer] != nullptr) {
+        uint64_t off = 0;
+        for (int r = 0; r < 3; ++r) {
+            const Slice& s = slices_[(size_t) (3 * layer + r)];
+            ptr[r] = tier_layer_[(size_t) layer] + off + expert_off * s.per_expert;
+            off += s.per_expert * (uint64_t) n_expert_;
+        }
+        return true;
+    }
+    for (int r = 0; r < 3; ++r) {
+        const Slice& s = slices_[(size_t) (3 * layer + r)];
+        ptr[r] = s.base + expert_off * s.per_expert;
+    }
+    return true;
+}
+
+// The expert's blob, assembled straight into the caller's buffer.  `blob()` assembles into a 64-slot staging ring
+// and hands out a pointer that is only good until the next call - the prompt path's streamed plan asks for ~20 000
+// experts at once and copies them much later, so it must materialize instead of keeping those pointers.
+
 // ================================ THE RESIDENT ARENA (R2.1) ================================
 
 // Plan v0.3 P6: the arena from the model's shard 1.  Each layer's gate, up and down tensors hold the 512 experts
@@ -1099,9 +1509,14 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     // a layer's experts may sit in another shard of the model (native_experts.txt v3): a name beside `gguf`
     const size_t cut = gguf.find_last_of("/\\");
     const std::string dir = cut == std::string::npos ? std::string() : gguf.substr(0, cut + 1);
-    auto file_of = [&](int64_t l) -> std::string {
-        if (lay.gguf_file.empty() || lay.gguf_file[(size_t) l].empty()) return gguf;
-        return dir + lay.gguf_file[(size_t) l];
+    auto file_of = [&](int64_t l, int r) -> std::string {
+        const std::string* name = &lay.gguf_file[(size_t) l];
+        if (r == 1 && !lay.gguf_file_up.empty() && !lay.gguf_file_up[(size_t) l].empty())
+            name = &lay.gguf_file_up[(size_t) l];
+        if (r == 2 && !lay.gguf_file_down.empty() && !lay.gguf_file_down[(size_t) l].empty())
+            name = &lay.gguf_file_down[(size_t) l];
+        if (name->empty()) return gguf;
+        return dir + *name;
     };
     auto worker = [&]() {
         std::ifstream f;
@@ -1110,19 +1525,19 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         for (;;) {
             const int64_t l = next.fetch_add(1);
             if (l >= lay.n_layers || bad) break;
-            const std::string name = file_of(l);
-            if (name != open_name) {
-                f.close();
-                f.clear();
-                f.open(name, std::ios::binary);
-                if (!f) { bad = true; return; }
-                open_name = name;
-            }
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
             const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
             const uint64_t at[3] = {0, fm.up_off, fm.down_off};
             for (int r = 0; r < 3; ++r) {
+                const std::string name = file_of(l, r);
+                if (name != open_name) {
+                    f.close();
+                    f.clear();
+                    f.open(name, std::ios::binary);
+                    if (!f) { bad = true; return; }
+                    open_name = name;
+                }
                 const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
                 const uint64_t total = per[r] * (uint64_t) lay.n_expert;
                 const uint64_t chunk = per[r] * 16;           // 16 experts per read
@@ -1283,3 +1698,63 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
 }
 
 }  // namespace strata::core
+
+
+// ================================ THE SOURCE-AGNOSTIC HELPERS ================================
+// Free functions, not virtuals: the CUDA objects of this build cannot be recompiled (nvcc 12.6 against GCC 16's
+// libstdc++), so `ExpertSource`'s vtable must not move.  The dispatch is a dynamic_cast per call - nanoseconds
+// next to the megabytes of expert bytes involved.
+
+namespace {
+
+/// The three tensors of a layer: where they land in the blob and how many bytes one expert of each takes.  The
+/// same numbers `NativeMappedExpertSource` uses when it assembles a blob.
+bool expert_slices(const strata::kernels::cpu::ExpertLayout& lay, int64_t layer, size_t off[3], size_t len[3]) {
+    if (layer < 0 || (size_t) layer >= lay.fmt.size() || (size_t) layer >= lay.bytes.size()) return false;
+    const strata::kernels::cpu::NativeFmt& fm = lay.fmt[(size_t) layer];
+    const uint64_t blob = lay.bytes[(size_t) layer];
+    if (blob == 0 || fm.up_off == 0 || fm.down_off == 0 || fm.down_off >= blob || blob - fm.down_off == 0) return false;
+    off[0] = 0;
+    off[1] = fm.up_off;
+    off[2] = fm.down_off;
+    len[0] = fm.up_off;
+    len[1] = fm.up_off;
+    len[2] = (size_t) (blob - fm.down_off);
+    return true;
+}
+
+}  // namespace
+
+bool strata::core::blob_pointer_stable(const ExpertSource& src) {
+    // the mapped source assembles the expert into a staging ring: its pointer moves with the next blob() call
+    if (dynamic_cast<const NativeMappedExpertSource*>(&src) != nullptr) return false;
+    return true;
+}
+
+bool strata::core::materialize_expert(ExpertSource& src, int64_t layer, int64_t expert, uint8_t* dst, size_t bytes) {
+    if (auto* mapped = dynamic_cast<NativeMappedExpertSource*>(&src)) {
+        // the file path: one sequential read per tensor, with the stager's threads giving the disk a queue
+        if (mapped->read_into(layer, expert, dst, bytes)) return true;
+        // the mapping: the page cache's copy, when the read could not be served
+        const uint8_t* ptr[3];
+        size_t off[3], len[3];
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        if (src.slices(layer, expert, ptr) && expert_slices(lay, layer, off, len)) {
+            bool fits = true;
+            for (int r = 0; r < 3; ++r)
+                if (ptr[r] == nullptr || off[r] + len[r] > bytes) fits = false;
+            if (fits) {
+                for (int r = 0; r < 3; ++r) std::memcpy(dst + off[r], ptr[r], len[r]);
+                return true;
+            }
+        }
+    }
+    const uint8_t* b = src.blob(layer, expert);
+    if (!b) return false;
+    std::memcpy(dst, b, bytes);
+    return true;
+}
+
+void strata::core::advise_experts(ExpertSource& src, int64_t layer) {
+    if (auto* mapped = dynamic_cast<NativeMappedExpertSource*>(&src)) mapped->advise_layer(layer);
+}

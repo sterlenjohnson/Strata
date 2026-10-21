@@ -51,9 +51,10 @@ LLAMA_CPP_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
 LLAMA_CPP_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_CPP_COMMIT}.zip"
 
 # The ready-made engine: <PREBUILT_URL><asset>, a zip with strata(.exe), strata-vision(.exe) and BUILD.json, built
-# by tools/make_release.py.  Set this to the GitHub release download folder when publishing, e.g.
+# by tools/make_release.py.  Empty here on purpose: this copy never asks the upstream release folder for an engine,
+# so a start never reaches out.  Point it at a release folder of your own to use ready-made engines again, e.g.
 # "https://github.com/<you>/Strata/releases/latest/download/" (or pass --prebuilt / set STRATA_PREBUILT_URL).
-PREBUILT_URL = "https://github.com/Niko1221/Strata/releases/latest/download/"
+PREBUILT_URL = ""
 PREBUILT_ASSET = "strata-windows-x64.zip" if WIN else "strata-linux-x64.zip"
 # the CUDA libraries the ready-made engine loads (the same CUDA 13.0 it is built with), from NVIDIA's pip packages
 CUDA_WHEELS = ["nvidia-cublas==13.0.2.14", "nvidia-cuda-runtime==13.0.96"]
@@ -540,6 +541,14 @@ def free_gb(path):
     return shutil.disk_usage(path).free / 1e9
 
 
+def offline() -> bool:
+    """True when this copy must not touch the network: STRATA_OFFLINE=1 (what --offline sets), or a file named
+    OFFLINE next to this script.  The engine itself never needs the network; every remote fetch here - the engine,
+    llama.cpp, the CUDA wheels, the packages, the model files - then says what is missing instead of reaching out."""
+    env = os.environ.get("STRATA_OFFLINE", "").strip().lower()
+    return env in ("1", "yes", "true", "on") or (ROOT / "OFFLINE").exists()
+
+
 # ------------------------------------------------------------------------------------------------ downloads
 def download(url, dst: Path, what=None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
@@ -548,6 +557,9 @@ def download(url, dst: Path, what=None):
     if dst.exists() and done(dst):
         ok(f"{what or dst.name} already downloaded")
         return
+    if url.startswith(("http://", "https://")) and offline():
+        fail(f"offline: {what or dst.name} is not here ({dst}) and this copy does not download",
+             "offline: put the file there yourself (a mirror, a USB drive), or unset STRATA_OFFLINE")
     if not url.startswith(("http://", "https://")):
         src = Path(url[7:] if url.startswith("file://") else url)
         if not src.exists():
@@ -667,6 +679,9 @@ def pip_install(packages, what):
     if not need:
         ok(f"{what} already installed")
         return
+    if offline():
+        fail(f"offline: {what} is missing from .venv", f"offline: install it yourself with "
+             f"{sys.executable} -m pip install {' '.join(need)}, or unset STRATA_OFFLINE")
     say(f"  Installing {what} ...")
     run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", *need])
     stamp.write_text(json.dumps(sorted(set(have) | set(need)), indent=0))
@@ -828,7 +843,7 @@ def get_prebuilt(url_base, gpu, vision, updating=False) -> Path | None:
             return eng
         say(f"  Updating the ready-made engine ({meta.get('version')} -> {'.'.join(map(str, MIN_ENGINE))} or newer) ...")
         info.unlink()
-    if not url_base:
+    if not url_base or offline():                      # nothing to ask, or offline: compile it here instead
         return None
     z = ROOT / "engine" / PREBUILT_ASSET
     base = url_base if url_base.endswith(("/", "\\")) else url_base + "/"
@@ -911,8 +926,8 @@ def update_installed_engine(url_base) -> None:
         if meta.get("src") == source_hash(ENGINE_SOURCES) and \
                 (vision == "none" or meta.get("vision_src") == source_hash(VISION_SOURCES)):
             return
-    elif ver >= MIN_ENGINE:
-        return
+    elif ver >= MIN_ENGINE or not url_base or offline():
+        return                                         # new enough, or nowhere to get one: keep the installed engine
     try:                                               # a running engine cannot be replaced (Windows keeps it locked)
         for x in (EXE, VEXE):
             if (eng / x).exists():
@@ -1575,6 +1590,8 @@ def main() -> int:
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
     ap.add_argument("--prebuilt", default=os.environ.get("STRATA_PREBUILT_URL", PREBUILT_URL),
                     help="where the ready-made engine is (a URL folder or a local folder)")
+    ap.add_argument("--offline", action="store_true",
+                    help="never touch the network: use the engine, the packages and the model files already here")
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
     ap.add_argument("--calibrate", action="store_true",
                     help="tune the engine's settings for this PC (about 5-10 minutes), then start the model")
@@ -1586,6 +1603,8 @@ def main() -> int:
                          "when the PC has no NVIDIA card Strata can use)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.offline:
+        os.environ["STRATA_OFFLINE"] = "1"             # every download() and pip_install() below checks this
     if a.gpu is not None:                              # --gpu 0,2 means --gpus 0,2 (a user tried it: issue report)
         if "," in a.gpu:
             a.gpus, a.gpu = a.gpus or a.gpu, None

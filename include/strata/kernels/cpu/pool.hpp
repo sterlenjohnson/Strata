@@ -56,6 +56,9 @@ struct ExpertJob {
 /// is bitwise the single-token job's.
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
+    /// The three parts of the same expert where the source keeps them (a mapped pack: gate and up in one tensor,
+    /// down in another).  Filled instead of `blob`, which is then null, so a native job is read in place.
+    const uint8_t* nslice[3] = {nullptr, nullptr, nullptr};
     int nt = 0;
     const ActQ* act[MAXT] = {};
     float* out[MAXT] = {};

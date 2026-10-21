@@ -280,15 +280,15 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
 }
 
 template <int TY, int NT>
-void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
+void gu_rows(const uint8_t* gate, const uint8_t* up, size_t gu_row, int n, const void* const* act, float* const* ff,
              int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT>(blob + (size_t) r * gu_row, nb, y, g);
-        row_dot_any<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u);
+        row_dot_any<TY, NT>(gate + (size_t) r * gu_row, nb, y, g);
+        row_dot_any<TY, NT>(up + (size_t) r * gu_row, nb, y, u);
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
     }
 }
@@ -305,17 +305,17 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
 }
 
 template <int TY>
-void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+void gu_rows_nt(int nt, const uint8_t* gate, const uint8_t* up, size_t gu_row, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
     switch (nt) {
-        case 1: gu_rows<TY, 1>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 2: gu_rows<TY, 2>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 3: gu_rows<TY, 3>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 4: gu_rows<TY, 4>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 5: gu_rows<TY, 5>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 6: gu_rows<TY, 6>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 7: gu_rows<TY, 7>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 1: gu_rows<TY, 1>(gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 2: gu_rows<TY, 2>(gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 3: gu_rows<TY, 3>(gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 4: gu_rows<TY, 4>(gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 5: gu_rows<TY, 5>(gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 6: gu_rows<TY, 6>(gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 7: gu_rows<TY, 7>(gate, up, gu_row, n, act, ff, r0, r1); break;
+        default: gu_rows<TY, 8>(gate, up, gu_row, n, act, ff, r0, r1); break;
     }
 }
 
@@ -342,12 +342,17 @@ bool iq256_supported(int type) noexcept {
 
 void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
+    iq256_gu_rows_at(type, blob, blob + up_off, gu_row, n, act, nt, ff, r0, r1);
+}
+
+void iq256_gu_rows_at(int type, const uint8_t* gate, const uint8_t* up, size_t gu_row, int n, const void* const* act,
+                      int nt, float* const* ff, int r0, int r1) {
     switch (type) {
-        case 16: gu_rows_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 17: gu_rows_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 18: gu_rows_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 21: gu_rows_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 22: gu_rows_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 16: gu_rows_nt<16>(nt, gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 17: gu_rows_nt<17>(nt, gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 18: gu_rows_nt<18>(nt, gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 21: gu_rows_nt<21>(nt, gate, up, gu_row, n, act, ff, r0, r1); break;
+        case 22: gu_rows_nt<22>(nt, gate, up, gu_row, n, act, ff, r0, r1); break;
         default: break;
     }
 }

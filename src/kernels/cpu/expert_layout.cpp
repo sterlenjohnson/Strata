@@ -122,10 +122,16 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             L.gguf_off[(size_t) (3 * l)] = go;
             L.gguf_off[(size_t) (3 * l + 1)] = uo;
             L.gguf_off[(size_t) (3 * l + 2)] = dox;
-            std::string file;             // v3: the shard that holds this layer (a file name beside --native)
-            if (ss >> file) {
-                if (L.gguf_file.empty()) L.gguf_file.assign((size_t) n_layers, std::string());
-                L.gguf_file[(size_t) l] = file;
+            std::string f0, f1, f2;       // v3: shard name(s) for gate, up, down (one name applies to all)
+            if (ss >> f0) {
+                if (L.gguf_file.empty()) {
+                    L.gguf_file.assign((size_t) n_layers, std::string());
+                    L.gguf_file_up.assign((size_t) n_layers, std::string());
+                    L.gguf_file_down.assign((size_t) n_layers, std::string());
+                }
+                L.gguf_file[(size_t) l] = f0;
+                if (ss >> f1) L.gguf_file_up[(size_t) l] = f1;
+                if (ss >> f2) L.gguf_file_down[(size_t) l] = f2;
             }
         }
         L.fmt[(size_t) l] = f;

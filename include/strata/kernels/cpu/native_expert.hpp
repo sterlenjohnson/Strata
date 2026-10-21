@@ -46,4 +46,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
 
+/// The same arithmetic when the blob's three parts are not contiguous: `gate` and `up` are the first rows of the two
+/// tensors of one expert (each `gu_row` bytes apart), `down` the first row of its down tensor.  A native pack read
+/// where it lies - the mapped experts - skips the per-token reassembly into a blob this way.
+void native_gu_rows_at(const NativeFmt& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                       float* const* ff, int r0, int r1);
+void native_down_rows_at(const NativeFmt& f, const uint8_t* down, const void* const* hq, int nt, float* const* out,
+                         int r0, int r1);
+
 }  // namespace strata::kernels::cpu

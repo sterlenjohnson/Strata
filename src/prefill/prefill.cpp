@@ -24,6 +24,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/core/expert_io.hpp"
 #include "strata/prefill/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -39,6 +40,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
+#include <typeinfo>
 #include <vector>
 
 #ifndef STRATA_PREFILL_MMQ
@@ -80,6 +83,9 @@ double g_pinned_share = 1.0;
 // and 96 when a large share goes through host copies (IQ3_S on 64 GB, a third unpinned: 96 slots 1216, 256 1070 -
 // the host copies are the limit and the bigger ring only takes cache slots).  STRATA_PREFILL_RING overrides.
 inline int ring_slots(size_t T) {
+    // STRATA_PREFILL_STREAM=0 keeps a chunk of 2048 or more on the 8-slot staging path (the one that is verified
+    // correct): the streamed walk over every non-resident expert is the A/B arm, not the default.
+    if (const char* s = std::getenv("STRATA_PREFILL_STREAM"); s && s[0] == '0') return STAGE;
     const char* v = std::getenv("STRATA_PREFILL_RING");
     const int r = v ? std::atoi(v) : (g_pinned_share >= 0.9 ? 384 : 96);
     const int big = r < 16 ? 16 : r > RING_MAX ? RING_MAX : r;
@@ -126,11 +132,20 @@ struct Alloc {
 // left the GPU without queued work while each ~2 MB memcpy ran (~15 s of a 32K prompt on IQ3_S).  Job j - a layer's
 // j-th unpinned expert, in launch order - lands in host buffer j % kRing, which is free again once the DMA of job
 // j - kRing (recorded by the launching thread, `issued`) is done.
+long long g_n_res = 0, g_n_pin = 0, g_n_job = 0, g_n_mat = 0, g_n_plain = 0;
+double g_mat_ms = 0;              // the materialization's time (the host copies)
+uint64_t g_mat_bytes = 0;
+
 struct Stager {
     // D-5: the pinned ring's depth (STRATA_STAGER_RING, default 16) - how far the host copies can run ahead of the
     // DMAs of the unpinned experts' blobs
     int kRing = 16;
-    struct Job { const uint8_t* src; size_t bytes; };
+    struct Job {
+        const uint8_t* src = nullptr;   // a plain source: copy these bytes
+        size_t bytes = 0;
+        int64_t layer = -1;             // else: materialize this expert into the buffer
+        int64_t expert = -1;
+    };
     std::vector<uint8_t*> buf;
     std::vector<char> pinned;
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned
@@ -148,6 +163,8 @@ struct Stager {
     std::condition_variable cv;
     std::vector<std::thread> threads;
     int device = 0;
+    core::ExpertSource* src = nullptr;   // the source the jobs materialize from
+    void set_source(core::ExpertSource* s) { src = s; }
 
     bool init(size_t blob_bytes, int nthreads) {
         if (const char* v = std::getenv("STRATA_STAGER_RING")) kRing = std::clamp(std::atoi(v), 2, 256);
@@ -197,7 +214,23 @@ struct Stager {
                     while (issued.load(std::memory_order_acquire) <= j - kRing) std::this_thread::yield();
                     cudaEventSynchronize(dma_done[b]);
                 }
-                std::memcpy(buf[b], jobs[(size_t) j].src, jobs[(size_t) j].bytes);
+                const Job& job = jobs[(size_t) j];
+                const auto tm0 = Clock::now();
+                if (job.layer >= 0) {
+                    ++g_n_mat;
+                    // the expert is materialized here, not at plan time: a mapped source's blob pointer
+                    // only holds until its next blob() call, and the plan asks for thousands at once
+                    if (!src || !core::materialize_expert(*src, job.layer, job.expert, buf[b], job.bytes)) {
+                        ready[(size_t) j].store(-1, std::memory_order_release);
+                        active.fetch_sub(1, std::memory_order_acq_rel);
+                        break;
+                    }
+                } else {
+                    ++g_n_plain;
+                    std::memcpy(buf[b], job.src, job.bytes);
+                }
+                g_mat_ms += ms_since(tm0);
+                g_mat_bytes += job.bytes;
                 ready[(size_t) j].store(1, std::memory_order_release);
                 active.fetch_sub(1, std::memory_order_acq_rel);
             }
@@ -230,6 +263,7 @@ struct Stager {
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
         while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+        if (ready[(size_t) j].load(std::memory_order_acquire) < 0) return nullptr;   // materialization failed
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
@@ -500,6 +534,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     if (!m.stager) {
         m.stager = std::make_unique<Stager>();
+        m.stager->set_source(m.src);   // the stager materializes the unpinned experts it copies
         const int hw = (int) std::thread::hardware_concurrency();
         const char* stv = std::getenv("STRATA_STAGER_THREADS");   // D-5: the host copy threads of unpinned blobs
         if (!m.stager->init((size_t) MAXBLOB(), stv ? std::clamp(std::atoi(stv), 1, 32) : std::max(2, std::min(4, hw / 4))))
@@ -981,6 +1016,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
 
+    static int dbg_stream_hits = 0;
+    static long long dbg_stream_misses = 0;
     for (int64_t c0 = 0; c0 < n; c0 += m.T) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
@@ -1086,18 +1123,49 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 seq_start[(size_t) l] = seq.size();
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-                    const uint8_t* b = m.src->blob(l, e);
-                    if (!b) { err = "prefill: expert source has no blob"; return false; }
                     int job = -1;
-                    if (!m.src->pinned(l, e)) {
+                    const uint8_t* b = nullptr;
+                    if (m.src->pinned(l, e) && core::blob_pointer_stable(*m.src)) {
+                        // a pinned source's blob is a stable address (an arena), so the copy engine reads it directly
+                        b = m.src->blob(l, e);
+                        if (!b) { err = "prefill: expert source has no blob"; return false; }
+                    } else {
+                        // an unpinned source's blob pointer only holds until its next blob() call, and this plan
+                        // asks for thousands of experts at once: the stager materializes them when it copies them
                         job = (int) js.size();
-                        js.push_back({b, (size_t) lay0.blob_bytes(l)});
+                        js.push_back({nullptr, (size_t) lay0.blob_bytes(l), l, e});
                     }
                     seq.push_back({(int32_t) l, e, b, job});
                 }
             }
             for (int64_t l = LE; l <= g.n_layers; ++l) seq_start[(size_t) l] = seq.size();
+            // read the chunk's experts in ahead: without it the kernel serves them as 4 KB faults at queue depth 1
+            for (int64_t l = LB; l < LE; ++l) core::advise_experts(*m.src, l);
             m.stager->start(std::move(js));
+            if (std::getenv("STRATA_PREFILL_DBG") != nullptr) {
+                // the streamed walk's plan: how many experts it will stream, and whether their blobs are DISTINCT
+                // (a shared slice would copy the wrong expert's weights, fast and wrong)
+                std::unordered_set<const uint8_t*> distinct, distinct_pin, distinct_unpin;
+                long long n_pin = 0, n_unpin = 0;
+                for (const auto& en : seq) {
+                    distinct.insert(en.blob);
+                    if (en.job < 0) { ++n_pin; distinct_pin.insert(en.blob); }
+                    else { ++n_unpin; distinct_unpin.insert(en.blob); }
+                }
+                std::fprintf(stderr, "strata dbg: stream plan: %zu entries, %lld pinned (%zu distinct), %lld unpinned "
+                             "(%zu distinct)\n", seq.size(), n_pin, distinct_pin.size(), n_unpin, distinct_unpin.size());
+                std::fprintf(stderr, "strata dbg: source %s, first entries:", typeid(*m.src).name());
+                for (size_t i = 0; i < seq.size() && i < 4; ++i) {
+                    const uint8_t* again = m.src->blob(seq[i].l, seq[i].e);
+                    std::fprintf(stderr, "  l%d e%d blob %p again %p %s pinned %d\n", (int) seq[i].l, (int) seq[i].e,
+                                 (const void*) seq[i].blob, (const void*) again,
+                                 again == seq[i].blob ? "SAME" : "MOVED", (int) m.src->pinned(seq[i].l, seq[i].e));
+                }
+                std::fflush(stderr);
+                std::fprintf(stderr, "strata dbg: stream plan: %zu entries, %zu distinct blobs, %zu layers, "
+                             "ring %d, chunk %lld\n", seq.size(), distinct.size(), (size_t) (LE - LB), m.ring,
+                             (long long) T);
+            }
         }
         struct StagerDone {
             Stager* st;
@@ -1116,6 +1184,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     ++stats_.experts_dma;
                 } else {
                     const uint8_t* hb = m.stager->wait(en.job);
+                    if (!hb) { err = "prefill: the expert source could not materialize the expert"; return false; }
                     cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                     m.stager->issued_one(en.job, m.copy);
                 }
@@ -1135,7 +1204,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             return v == nullptr || std::atoi(v) != 0;
         }();
         std::atomic<size_t> a_issued{0}, a_consumed{0};
-        std::atomic<bool> a_stop{false};
+        std::atomic<bool> a_stop{false}, a_failed{false};
+        bool failed = false;   // the issuer could not materialize an expert
         double iss_ms = 0;
         int64_t iss_streamed = 0, iss_dma = 0;
         std::thread issuer;
@@ -1146,11 +1216,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         } issuer_join{&a_stop, &issuer};
         const bool threaded_issue = stream_all && issuer_on;
         if (threaded_issue) {
-            issuer = std::thread([&] {
+            issuer = std::thread([&]() -> bool {
                 const core::OnDevice od(m.device);
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
                     while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
-                        if (a_stop.load(std::memory_order_acquire)) return;
+                        if (a_stop.load(std::memory_order_acquire)) return true;
                         std::this_thread::yield();
                     }
                     const StreamEntry& en = seq[idx];
@@ -1163,6 +1233,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         ++iss_dma;
                     } else {
                         const uint8_t* hb = m.stager->wait(en.job);
+                        if (!hb) {
+                            a_failed.store(true, std::memory_order_release);
+                            a_issued.store(1 << 30, std::memory_order_release);
+                            return false;
+                        }
                         cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }
@@ -1172,6 +1247,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     ++iss_streamed;
                     a_issued.store(idx + 1, std::memory_order_release);
                 }
+                return true;
             });
         } else if (stream_all) {
             issue_until((size_t) m.ring);   // layer 0's first experts, behind the embedding and the PLE
@@ -1179,7 +1255,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
         auto wait_issued = [&](size_t k) {
             if (!threaded_issue) return;
-            while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+            while (a_issued.load(std::memory_order_acquire) <= k) {
+                if (a_failed.load(std::memory_order_acquire)) {
+                    err = "prefill: the expert source could not materialize the expert";
+                    failed = true;
+                    return;
+                }
+                std::this_thread::yield();
+            }
         };
         auto give_back = [&](size_t upto) {
             if (threaded_issue) a_consumed.store(upto, std::memory_order_release);
@@ -1565,6 +1648,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     } else {
                         gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
                     }
+                    // read the next layer's experts in ahead of the copy (the disk is the limit when the page
+                    // cache cannot hold the expert set)
+                    core::advise_experts(*m.src, l + 1);
                     // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
                     int stage_next = 0;
                     std::vector<int> stage_of(order.size(), -1);
@@ -1574,12 +1660,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         std::vector<Stager::Job> js;
                         for (size_t j = 0; j < order.size(); ++j) {
                             const int32_t e = order[j];
-                            if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-                            if (m.src->pinned(l, e)) continue;
-                            const uint8_t* b = m.src->blob(l, e);
-                            if (!b) { err = "prefill: expert source has no blob"; return false; }
+                            if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) { ++g_n_res; continue; }
+                            if (m.src->pinned(l, e) && core::blob_pointer_stable(*m.src)) { ++g_n_pin; continue; }
                             job_of[j] = (int) js.size();
-                            js.push_back({b, (size_t) lay.blob_bytes(l)});
+                            ++g_n_job;
+                            js.push_back({nullptr, (size_t) lay.blob_bytes(l), l, e});
                         }
                         m.stager->start(std::move(js));
                     }
@@ -1591,16 +1676,17 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         const int sl = stage_next;
                         stage_next = (stage_next + 1) % STAGE;
                         const auto th = Clock::now();
-                        const uint8_t* b = m.src->blob(l, e);
-                        if (!b) { err = "prefill: expert source has no blob"; return false; }
-                        if (m.src->pinned(l, e)) {
+                        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[sl], 0);
+                        if (m.src->pinned(l, e) && core::blob_pointer_stable(*m.src)) {
                             // DMA straight from the page-locked arena: the copy stream only waits for the slot
-                            if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[sl], 0);
+                            const uint8_t* b = m.src->blob(l, e);
+                            if (!b) { err = "prefill: expert source has no blob"; return false; }
                             cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                             ++stats_.experts_dma;
                         } else {
                             // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
                             const uint8_t* hb = m.stager->wait(job_of[j]);
+                            if (!hb) { err = "prefill: the expert source could not materialize the expert"; return false; }
                             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[sl], 0);
                             cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                             m.stager->issued_one(job_of[j], m.copy);
@@ -1695,6 +1781,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     } else {
                         // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
                         // pick only gives its slot back
+                        static const bool dbg_stream = std::getenv("STRATA_PREFILL_DBG") != nullptr;
                         size_t k = seq_start[(size_t) l];
                         const size_t kend = seq_start[(size_t) l + 1];
                         auto release_to = [&](int32_t e_stop) {
@@ -1711,12 +1798,24 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                 const int sl = (int) (k % (size_t) m.ring);
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k);
+                                if (failed) return false;
                                 cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
                                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                                 consumed = ++k;
                                 give_back(consumed);
                             } else {
                                 ++stats_.experts_resident;
+                                if (dbg_stream) {
+                                    // the routing picked an expert the streamed walk did not have: the resident branch
+                                    // reads device_slot(host_res[...]), and host_res is -1 for a non-resident expert
+                                    if (dbg_stream_hits < 8) {
+                                        ++dbg_stream_hits;
+                                        std::fprintf(stderr, "strata dbg: stream walk miss: layer %lld expert %d "
+                                                     "host_res %d (order %zu, seq %zu of %zu)\n", (long long) l, (int) e,
+                                                     (int) m.host_res[(size_t) l * m.g->n_expert + e], order.size(), k, kend);
+                                    }
+                                    ++dbg_stream_misses;
+                                }
                                 if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1)) return false;
                             }
                         }
@@ -1862,8 +1961,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             std::snprintf(b, sizeof b, " %s %.0f (%.1f%%)", kPfNames[i], pt.ms[i], total > 0 ? 100.0 * pt.ms[i] / total : 0.0);
             line += b;
         }
-        std::fprintf(stderr, "strata prefill timing: %lld tokens, GPU timeline %.0f ms, wall %.0f ms, host staging %.0f ms:%s\n",
-                     (long long) n, total, ms_since(t_start), stats_.ms_experts_host, line.c_str());
+        std::fprintf(stderr, "strata prefill timing: %lld tokens, GPU timeline %.0f ms, wall %.0f ms, host staging %.0f ms:%s\n"
+                             "strata prefill timing: stream walk misses %lld (printed %d), jobs %lld materialized %lld "
+                             "plain %lld resident %lld pinned %lld, materialization %.0f ms for "
+                             "%.2f GiB (%.0f MB/s)\n",
+                     (long long) n, total, ms_since(t_start), stats_.ms_experts_host, line.c_str(),
+                     dbg_stream_misses, dbg_stream_hits, g_n_job, g_n_mat, g_n_plain, g_n_res, g_n_pin, g_mat_ms,
+                     (double) g_mat_bytes / 1073741824.0,
+                     g_mat_ms > 0 ? (double) g_mat_bytes / 1048576.0 / g_mat_ms : 0.0);
         std::fprintf(stderr, "strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);

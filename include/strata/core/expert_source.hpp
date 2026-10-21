@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <utility>
 #include <string>
 #include <vector>
@@ -85,6 +86,16 @@ public:
     /// immediately and nothing is retained.  A CACHING source must return pointers into the cache, not into a
     /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
+
+    /// The same expert's gate, up and down tensors **where the source keeps them** - a mapped pack reads its
+    /// experts in place, so a native job needs no reassembly.  The pointers must stay valid while the pool runs
+    /// (mapped pages and an arena do).  False means "use `blob()`".
+    virtual bool slices(int64_t layer, int64_t expert, const uint8_t* ptr[3]) {
+        (void) layer;
+        (void) expert;
+        (void) ptr;
+        return false;
+    }
 
     /// Blobs touched, for the driver to report.  A source that does not count returns 0.
     virtual int64_t reads() const { return 0; }
@@ -213,6 +224,7 @@ struct ExpertDispatch {
     // pool - queries it: SUCCESS means the GPU finished while the CPU was working, NOT-READY means it had not.
     // Same shape as the doorbell's `rings_mid_graph`, and for the same reason.
     void* hit_done = nullptr;      ///< cudaEvent_t, created at session setup
+    int64_t hit_launched = 0;   ///< layers where the hit work was launched on the device
     int64_t hit_ready = 0;         ///< layers where the hit work was DONE by the time the pool returned
     int64_t hit_late = 0;          ///< layers where it was not
     /// The candidate fix, as an A/B arm: enter the driver once right after the hit launch.  If submission is
@@ -357,6 +369,116 @@ private:
 #else
     int fd_ = -1;
 #endif
+};
+
+// ================================ THE MAPPED NATIVE PACK ================================
+//
+// **THIS IS THE MODE FOR A MACHINE WHOSE RAM IS SMALLER THAN ITS MODEL.**  `ArenaExpertSource` reads the expert
+// set into an anonymous arena, which the CPU pool then streams at DRAM speed - but the arena has to hold
+// `lay.total`: 46.84 GiB for a native 3.5 bpw pack against the 50.3 GiB of anonymous memory this engine gets on a
+// 62 GiB machine that also needs 2.27 GiB of pinned KV and ~3 GiB of dense weights.  Measured: RSS climbs to
+// 50.6 GB while the arena loads and the kernel OOM-kills the process (`anon-rss 47.9 GB`) before the first
+// `READY` - which looks exactly like a hang in serve-mode start-up and is not one.
+//
+// This source keeps the experts where they already are: the model's GGUF shards, mapped read-only.  Those pages
+// are page cache, so the kernel can drop them under pressure instead of killing the engine, and the hot set
+// stays cached because every byte read is read again on the next token.  Nothing is copied at open time.
+//
+// The blobs are ASSEMBLED ON DEMAND, because a blob is `[gate rows | up rows | down rows]` for one expert of one
+// layer while the shard holds each of those three tensors as one contiguous 512-expert block - and for a layer
+// whose tensors span two shards (`native_experts.txt` v3: gate/up in shard 1, down in shard 2) no single mapping
+// contains all three at all.  `ExpertSource::blob` allows that: the pointer only has to stay valid until the next
+// call, and the dispatcher asks for at most MAXT x k blobs of a layer before it computes them (8 x 8 = 64 here),
+// so the staging ring below is per-thread and that many blobs long.
+class NativeMappedExpertSource : public ExpertSource {
+public:
+    NativeMappedExpertSource() = default;
+    ~NativeMappedExpertSource() override;
+    NativeMappedExpertSource(const NativeMappedExpertSource&) = delete;
+    NativeMappedExpertSource& operator=(const NativeMappedExpertSource&) = delete;
+
+    /// Maps every shard `native_experts.txt` names (a name is resolved beside `native_gguf`).  The loaded layout
+    /// must be a native one: the slice offsets come from `gguf_off` and `fmt[l].up_off` / `down_off`, the same
+    /// numbers `load_experts_gguf` fills an arena from - so a blob from here is byte-identical to an arena blob.
+    bool open(const std::string& native_gguf, int64_t n_layers, int64_t n_expert, std::string& err);
+    void close();
+
+    const uint8_t* blob(int64_t layer, int64_t expert) override;
+    /// The three tensors of one expert, straight out of the shards: the pool's native kernels take them from there,
+    /// which is what keeps a mapped expert from being copied into a staging ring once per token.
+    bool slices(int64_t layer, int64_t expert, const uint8_t* ptr[3]) override;
+    int64_t reads() const override { return reads_; }
+
+    int64_t mapped_files() const { return (int64_t) maps_.size(); }
+    /// Build a RAM tier of the hottest experts the CPU serves: the profile's pairs after the first `skip` ones
+    /// (the GPU's share), read into an ordinary-RAM arena up to `budget_bytes`.  The prompt path's reads and the
+    /// decode's misses then come from RAM instead of the shard: 70.75 GiB of shards do not fit in the page cache,
+    /// so the same bytes are otherwise re-read from the disk on every chunk.  Non-virtual (the vtable is frozen).
+    bool build_tier(const std::vector<std::pair<int32_t, int32_t>>& ranked, size_t skip, uint64_t budget_bytes,
+                    std::string& err);
+    /// One expert's blob, read from the shard with pread (the file path, not a page fault).
+    bool read_expert_bytes(int64_t layer, int64_t expert, uint8_t* dst);
+    /// The tier's size, and how many experts it holds.
+    uint64_t tier_bytes() const { return tier_bytes_; }
+    size_t tier_experts() const { return tier_count_; }
+
+    /// Read this layer's experts into the page cache, ahead of the copy.  The prompt path needs ~38.8 GB per chunk
+    /// out of 70.75 GiB of shards and the page cache cannot hold that, so without a readahead the kernel serves the
+    /// experts as 4 KB faults at queue depth 1: the disk sits at 48 % busy moving 56 MB/s, where it can do
+    /// 3.1 GB/s.  NON-VIRTUAL on purpose: this build's CUDA objects cannot be recompiled, so the vtable is frozen.
+    void advise_layer(int64_t layer);
+    /// Read the expert's blob straight into `dst` with pread (the file, not the mapping).  A page fault on the
+    /// mapping asks the kernel for 4 KB at a time; a pread of the whole expert is one sequential request, and
+    /// several of them in flight (the stager's threads) give the disk a queue it can work with.  False means "could
+    /// not read it" - the caller falls back to the mapping.
+    bool read_into(int64_t layer, int64_t expert, uint8_t* dst, size_t bytes);
+
+    uint64_t mapped_bytes() const { return mapped_bytes_; }
+
+private:
+    /// The staging ring's length: `MAXT` tokens per verify window x the router's k.  An engine whose k is larger
+    /// would have to grow this - the dispatcher dedups the tokens' experts into `jobs_multi`, which is the array
+    /// that holds these pointers while the pool runs.
+    static constexpr int64_t kRing = 64;
+    struct Map {
+        std::string path;
+        const uint8_t* base = nullptr;
+        uint64_t bytes = 0;
+#if defined(_WIN32)
+        void* file = nullptr;
+        void* mapping = nullptr;
+#else
+        int fd = -1;
+#endif
+    };
+    /// One tensor of one layer: where it starts in its shard and how many bytes one expert of it takes.
+    struct Slice {
+        const uint8_t* base = nullptr;
+        uint64_t per_expert = 0;   ///< bytes of one expert inside the tensor
+        uint64_t at = 0;           ///< where those bytes go in the blob
+    };
+
+    std::vector<Map> maps_;
+    std::vector<Slice> slices_;    ///< 3 x n_layers: gate, up, down
+    /// The RAM tier: WHOLE TENSORS of the hottest layers, so the stride the native kernels expect is preserved and
+    /// both the prompt path and the decode can read from it (a per-expert tier would serve only the prompt path,
+    /// and the decode would lose the page cache the tier displaced).  The arena is PAGE-LOCKED on purpose: ordinary
+    /// RAM would come out of the page cache.
+    uint8_t* tier_ = nullptr;
+    size_t tier_capacity_ = 0;   ///< the arena's size
+    size_t tier_alloc_ = 0;     ///< what was allocated
+    bool tier_pinned_ = false;
+    /// Per layer x expert: the expert's blob in the arena (-1 when the layer is not tiered).
+    std::vector<int64_t> tier_index_;
+    /// Per layer: the three tensors' bases in the arena (null when the layer is not tiered).
+    std::vector<uint8_t*> tier_layer_;
+    std::vector<uint64_t> tier_layer_bytes_;
+    uint64_t tier_bytes_ = 0;
+    size_t tier_count_ = 0;
+    int64_t n_layers_ = 0;
+    int64_t n_expert_ = 0;
+    uint64_t mapped_bytes_ = 0;
+    int64_t reads_ = 0;
 };
 
 // ================================ THE RESIDENT ARENA (R2.1) ================================

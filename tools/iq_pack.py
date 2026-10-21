@@ -314,12 +314,14 @@ def main() -> int:
                  % (n_expert, offset, src.name))
         for l, gt, dt, off, blob, ts in layout:
             ws = [model.where[t.name] for t in ts]
-            if len({w[3] for w in ws}) != 1:
-                print("layer %d: its gate/up/down tensors are in different shards" % l)
-                return 1
-            gg, shard = ws[0][0], ws[0][3]
-            line = "%d %d %d %d %d %d %d %d" % (l, gt, dt, off, blob, *[gg.data_start + t.offset for t in ts])
-            fo.write(line + ("" if shard == src else " " + shard.name) + "\n")
+            # v3 supports per-tensor shard names for layers whose tensors span shards
+            shards_for_layer = [w[3].name for w in ws]
+            gg = ws[0][0]
+            line = "%d %d %d %d %d %d %d %d" % (l, gt, dt, off, blob, *[w[0].data_start + t.offset for w, t in zip(ws, ts)])
+            if len(set(shards_for_layer)) == 1:
+                fo.write(line + ("" if shards_for_layer[0] == src.name else " " + shards_for_layer[0]) + "\n")
+            else:
+                fo.write(line + " " + " ".join(shards_for_layer) + "\n")
     if a.skip_experts or not a.experts_bin:
         if (out / "experts.bin").exists() and not a.experts_bin:
             print("note: %s/experts.bin exists; the engine reads it instead of the GGUF" % out)

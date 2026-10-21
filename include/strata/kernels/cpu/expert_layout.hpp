@@ -25,7 +25,11 @@ struct ExpertLayout {
     std::vector<uint64_t> gguf_off;
     /// Per layer, the GGUF file (a name beside the --native shard) that holds its experts when the model's
     /// shards split the layers (Swift's GGUFs: layers 13-47 in shard 2).  Empty = the --native shard itself.
-    std::vector<std::string> gguf_file;
+    /// v3 supports up to three names (gate, up, down) for layers whose tensors span shards; a single name
+    /// applies to all three (backward compatible).
+    std::vector<std::string> gguf_file;       ///< gate shard (or sole shard for backward compat)
+    std::vector<std::string> gguf_file_up;    ///< up shard (empty = gguf_file)
+    std::vector<std::string> gguf_file_down;  ///< down shard (empty = gguf_file)
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
 

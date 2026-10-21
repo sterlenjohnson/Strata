@@ -183,6 +183,7 @@ struct Options {
     bool no_host_worker = false;
     bool mmap_experts = false;    ///< R2.1: opt OUT of the resident arena, back to MapViewOfFile
     bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM
+    int64_t resident_expert_tier_mib = 0; ///< a RAM tier of the hottest CPU-side experts (the prompt path's reads)
     /// R4: slots of VRAM-resident experts.  **0 = off, and off is the default.**
     /// **THE COMMENT THAT USED TO BE HERE WAS FALSE AND ROUND 328 MEASURED IT.**  It said "the cache has no
     /// consumer yet - `moe_hit_grouped_s2` does not exist - so switching it on costs the fill traffic and
@@ -435,7 +436,14 @@ void usage() {
                  "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
                  "                       The A/B arm: the mmap's rate depends on the OS page cache holding\n"
                  "                       34 GB, and measured 71.97 vs 34.78 ms/token cold vs warm.\n"
+                 "                       On a NATIVE pack with no experts.bin it maps the model's GGUF shards\n"
+                 "                       instead: the mode for a machine whose RAM cannot hold the expert set.\n"
                  "  --resident-cpu-experts  with mmap and a static profile, keep CPU misses resident in ordinary RAM.\n"
+                 "  --resident-expert-tier-mib N  a RAM tier of the N MiB hottest CPU-side experts (the profile's\n"
+                 "                       order after the GPU's share), so the prompt path's reads come from RAM.\n"
+                 "  --host-register-mib N   page-lock and CUDA-register N MiB of the mapped shards (the hot layers),\n"
+                 "                       so the GPU reads those experts over PCIe and the host never copies them.\n"
+
                  "                       Borrowed GPU-cache entries may read from mmap during prompt prefill.\n");
 }
 
@@ -1071,6 +1079,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-stages") o.gpu_stages = true;
         else if (a == "--mmap-experts") o.mmap_experts = true;
         else if (a == "--resident-cpu-experts") o.resident_cpu_experts = true;
+        else if (a == "--resident-expert-tier-mib") o.resident_expert_tier_mib = std::atoll(next(a.c_str()));
         else if (a == "--stats") o.stats = true;
         else if (a == "--shared-late") o.shared_late = true;
         else if (a == "--keep-canonical") o.keep_canonical = true;
@@ -1761,19 +1770,26 @@ int main(int argc, char** argv) {
     // CUDA error left set by the failed `cudaHostRegister` and read later by `gr_read`'s launch check.  See the
     // note in `pinned.cu`.
     strata::core::FileExpertSource src;
+    strata::core::NativeMappedExpertSource gguf_src;
     strata::core::ArenaExpertSource arena_src;
     strata::core::ExpertSource* srcp = nullptr;
-    if (o.mmap_experts) {
+    if (o.mmap_experts && native_pack && !std::filesystem::exists(std::filesystem::path(o.pack) / "experts.bin")) {
+        // A native (IQ) pack with no experts.bin: the shards themselves are the expert file, mapped read-only and
+        // read on demand.  This is the mode for a machine whose RAM cannot hold `lay.total` - the arena would be
+        // OOM-killed while it loads, which reads as a hang in serve start-up.
+        if (!gguf_src.open(o.native_preset, g.n_layers, g.n_expert, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: experts via the mapped GGUF shards (--mmap-experts: %lld files, %.2f GiB "
+                             "mapped, no arena)\n", (long long) gguf_src.mapped_files(),
+                     (double) gguf_src.mapped_bytes() / 1073741824.0);
+        srcp = &gguf_src;
+    } else if (o.mmap_experts) {
         // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
         // built with `tools/iq_pack.py --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
         // mode: the experts come from the file through the OS cache instead of a pinned copy in RAM, for a PC whose
         // GPU holds most of them but whose RAM cannot hold them all.
-        if (native_pack && !std::filesystem::exists(std::filesystem::path(o.pack) / "experts.bin")) {
-            std::fprintf(stderr, "strata generate: --mmap-experts needs the pack's experts.bin; %s is a native (IQ) pack "
-                                 "built without it: python tools/iq_pack.py --gguf <shard 1> --out %s --experts-bin\n",
-                         o.pack.c_str(), o.pack.c_str());
-            return 2;
-        }
         if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -2178,6 +2194,30 @@ int main(int argc, char** argv) {
         mem_mark("the profile fill");
         std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile; slot 0 verified\n",
                      (long long) prefilled, (long long) want);
+    }
+
+    // the RAM tier of the hottest CPU-side experts: the prompt path reads the whole expert set per chunk and the
+    // page cache cannot hold it, so the tier is what keeps those bytes off the disk.  It starts after the GPU's
+    // share of the profile (those are resident in VRAM) and follows the profile's order.
+    if (o.resident_expert_tier_mib > 0) {
+        auto* mapped = dynamic_cast<strata::core::NativeMappedExpertSource*>(srcp);
+        if (mapped == nullptr) {
+            std::fprintf(stderr, "strata generate: --resident-expert-tier-mib needs the mapped expert shards\n");
+            return 1;
+        }
+        if (profile.empty()) {
+            std::fprintf(stderr, "strata generate: --resident-expert-tier-mib needs --expert-profile\n");
+            return 1;
+        }
+        mem_mark("the expert RAM tier");
+        const uint64_t budget = (uint64_t) o.resident_expert_tier_mib * 1024ull * 1024ull;
+        const size_t skip = (size_t) std::max<int64_t>(0, prefilled);
+        if (!mapped->build_tier(profile, skip, budget, err)) {
+            std::fprintf(stderr, "strata generate: the expert RAM tier: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: expert RAM tier: %zu experts, %.2f GiB (profile order after %zu)\n",
+                     mapped->tier_experts(), (double) mapped->tier_bytes() / 1073741824.0, skip);
     }
 
     if (o.resident_cpu_experts) {
@@ -3504,8 +3544,11 @@ int main(int argc, char** argv) {
                                          ? ss.qsa_states[0].n_slots * 4 : 0),
                         (long long) xcache.slots(), (long long) (xcache.bytes() >> 20), o.spec, o.mtp_max_t,
                         o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
-                        (long long) (strata::kernels::cpu::expert_layout().total >> 20), pool.workers(), o.pcie_frac,
-                        o.spec_min_p);
+                        // the experts the engine holds as ANONYMOUS memory, which is what the server's "RAM is tight"
+                        // warning is about.  A mapped source holds none: its experts are page cache, which the kernel
+                        // reclaims instead of killing the engine, so 0 is the honest number there.
+                        (long long) (srcp == &arena_src ? strata::kernels::cpu::expert_layout().total >> 20 : 0),
+                        pool.workers(), o.pcie_frac, o.spec_min_p);
         }
         // issue #29: a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on
         // a flag nobody will raise - end the engine with where it was, so the server starts it again instead of the
@@ -5061,8 +5104,15 @@ int main(int argc, char** argv) {
         if (o.expert_cache > 0) {
             const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t hl = drive.d.hit_ready + drive.d.hit_late;
-            std::printf("%-24s %lld of %lld layers the hit work was DONE when the pool returned\n",
-                        "  R4 overlap", (long long) drive.d.hit_ready, (long long) hl);
+            // "0 of 0" means the counter never ran, not that nothing overlapped: say which it was
+            if (drive.d.hit_launched == 0)
+                std::printf("%-24s the hit path never ran on the device (no launches to observe)\n",
+                            "  R4 overlap");
+            else
+                std::printf("%-24s %lld of %lld layers the hit work was DONE when the pool returned "
+                            "(%lld layers launched it)\n",
+                            "  R4 overlap", (long long) drive.d.hit_ready, (long long) hl,
+                            (long long) drive.d.hit_launched);
             std::printf("%-24s %lld of %lld = %.4f      (%lld admitted, %lld refused, cache %.4f%% full)\n",
                         "  R4 expert-cache hits", (long long) drive.d.cache_hits, (long long) look,
                         look > 0 ? (double) drive.d.cache_hits / (double) look : 0.0,
