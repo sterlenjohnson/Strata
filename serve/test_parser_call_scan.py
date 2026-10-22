@@ -9,7 +9,7 @@ from serve import frontend
 
 class ReferenceParser(frontend.OutputParser):
     def _wrapped_call_end(self):
-        return frontend.call_end(self.buf)
+        return frontend.call_end(self.buf, wrapper=self.recover)
 
 
 def events_without_ids(events):
@@ -55,6 +55,64 @@ class CallScanTests(unittest.TestCase):
                     parser.feed(char)
                 self.assertEqual(walk.call_count, before + 1)
                 self.assertEqual(parser._call_end_checked, 0)
+
+
+class WrapperClosesTheCall(unittest.TestCase):
+    """The model closed the call with the wrapper's own tag instead of `</function>`.
+
+    The template says a call ends with `</function>` and the wrapper with `</tool_call>`.  A model
+    that writes the wrapper's tag where the function's belongs leaves the call open: the walk
+    never finishes, the whole block came back as text, and a client had nothing to dispatch.
+    """
+    TOOLS = [{"name": "write", "parameters": {"properties": {"text": {"type": "string"}}}}]
+
+    def call(self, closer):
+        return (frontend.CALL_START + "\n" + frontend.FUNC_START + "write>\n"
+                + frontend.PARAM_START + "text>\nhello\n" + frontend.PARAM_END + closer)
+
+    def parse(self, text, recover):
+        parser = frontend.OutputParser(thinking=False, tools=self.TOOLS, recover=recover)
+        events = parser.feed(text) + parser.finish()
+        calls = [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"]
+        content = "".join(e.text for e in events if e.kind == "content").strip()
+        return calls, content, parser.unread
+
+    def test_the_wrapper_closes_a_call_without_a_function_end(self):
+        # With the recovery on, the call is the call: the model closed it with the wrapper's own tag.
+        text = self.call(frontend.CALL_END)
+        calls, content, unread = self.parse(text, True)
+        self.assertEqual(calls, [("write", {"text": "hello"})])
+        self.assertEqual(content, "")
+
+    def test_without_the_recovery_the_block_comes_back_as_text_and_is_counted(self):
+        # The default is the conservative rule, so the block is not a call - but it is counted, so the
+        # engine says so instead of failing silently.
+        text = self.call(frontend.CALL_END)
+        calls, content, unread = self.parse(text, False)
+        self.assertEqual(calls, [])
+        self.assertIn("hello", content)
+        self.assertEqual(unread, 1)
+
+    def test_the_template_form_still_reads(self):
+        text = self.call(frontend.FUNC_END + frontend.CALL_END)
+        for recover in (False, True):
+            with self.subTest(recover=recover):
+                calls, content, _ = self.parse(text, recover)
+                self.assertEqual(calls, [("write", {"text": "hello"})])
+                self.assertEqual(content, "")
+
+    def test_a_value_that_documents_the_tags_is_kept_whole(self):
+        # #210: a value that contains </parameter> and </tool_call> is one value, not two calls.
+        value = ("Close each value with </parameter> and the call with </function></tool_call>.\n"
+                 "<parameter=x>\nnot a parameter\n</parameter>\nend")
+        text = (frontend.CALL_START + "\n" + frontend.FUNC_START + "write>\n"
+                + frontend.PARAM_START + "text>\n" + value + "\n" + frontend.PARAM_END
+                + frontend.FUNC_END + "\n" + frontend.CALL_END)
+        for recover in (False, True):
+            with self.subTest(recover=recover):
+                calls, content, _ = self.parse(text, recover)
+                self.assertEqual(calls, [("write", {"text": value})])
+                self.assertEqual(content, "")
 
 
 if __name__ == "__main__":

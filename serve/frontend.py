@@ -688,25 +688,34 @@ _LOOSE_OPEN = re.compile(r"<\s*(?:function\s*[=:]\s*|=\s*)?([A-Za-z0-9_.\-]+)\s*
 _LOOSE_PART = re.compile(r"<\s*(?:function[ \t]*[=:]?\s*|=\s*)?[A-Za-z0-9_.\-]*\s*$")
 
 
-def param_end(text: str, final: bool = False) -> int:
+def param_end(text: str, final: bool = False, wrapper: bool = False) -> int:
     """Where a parameter value in `text` ends: the first `</parameter>` followed (after whitespace) by the next
     `<parameter=` or `</function>` - the same text inside a value (a file that documents the call format, #210) is
-    part of the value.  -1: none yet; -2: a candidate whose follower has not arrived (streaming; `final` accepts it)."""
+    part of the value.  -1: none yet; -2: a candidate whose follower has not arrived (streaming; `final` accepts it).
+
+    `wrapper`: the call's own `</tool_call>` also ends a value.  That is the model closing the call with the
+    wrapper's tag where the function's belongs - the template's form with the wrong terminator - and without it
+    the walk never finishes, so the whole block came back as text and the client had nothing to dispatch.  It is
+    opt-in with the rest of the recovery (`tool_call_recovery`), because a value that contains the two tags
+    adjacent is a value the conservative rule keeps whole."""
     at = text.find(PARAM_END)
     while at >= 0:
         after = text[at + len(PARAM_END):].lstrip()
-        if after.startswith(("<parameter=", FUNC_END)):
+        if after.startswith(("<parameter=", FUNC_END)) or (wrapper and after.startswith(CALL_END)):
             return at
-        if not after or "<parameter=".startswith(after) or FUNC_END.startswith(after):
+        if (not after or "<parameter=".startswith(after) or FUNC_END.startswith(after)
+                or (wrapper and CALL_END.startswith(after))):
             return at if final else -2
         at = text.find(PARAM_END, at + 1)
     return -1
 
 
-def call_end(text: str) -> int:
+def call_end(text: str, wrapper: bool = False) -> int:
     """Where a tool call's body ends (#210): the `</tool_call>` after the call's own `</function>`, found by walking
     its parameters with param_end, so a value may contain either tag.  -1: not complete yet.  A body that is not in
-    the call format ends at the first `</tool_call>`, as before."""
+    the call format ends at the first `</tool_call>`, as before.
+
+    `wrapper`: the call may be closed by the wrapper's own tag instead of its `</function>` (see `param_end`)."""
     s = text.lstrip()
     pos = len(text) - len(s)
     if not s.startswith("<function="):
@@ -723,7 +732,7 @@ def call_end(text: str) -> int:
             gt = text.find(">", pos)
             if gt < 0:
                 return -1
-            end = param_end(text[gt + 1:])
+            end = param_end(text[gt + 1:], wrapper=wrapper)
             if end < 0:
                 return -1
             pos = gt + 1 + end + len(PARAM_END)
@@ -1064,6 +1073,19 @@ class OutputParser:
             return None
         return after[0] not in "\r\n"
 
+    def _opened_like_a_call(self, body: str) -> bool:
+        """#3441: does `body` open like a call of a tool the request declared - `<function=NAME>` with a
+        declared name?  A block that did and was not read as a call is counted, so the server's window
+        says so instead of the client quietly getting nothing.  The body may still carry the wrapper's
+        opening tag, so it is taken off first."""
+        opener = body.lstrip()
+        if opener.startswith(CALL_START):
+            opener = opener[len(CALL_START):].lstrip()
+        if not opener.startswith(FUNC_START):
+            return False
+        gt = opener.find(">")
+        return gt > 0 and opener[len(FUNC_START):gt].strip() in self.schemas
+
     def _release(self, deliver: bool) -> list[Event]:
         """Settle the calls waiting in self.pending: events for real calls, or all of it back as reasoning text."""
         out = []
@@ -1074,6 +1096,12 @@ class OutputParser:
             elif call is None or not deliver:
                 if call is not None:
                     self.refused += 1
+                else:
+                    # #3441: a block that opened like a call and did not become one - its terminator was not
+                    # the one the template uses, or its name was not a declared tool.  It goes back as
+                    # reasoning text, so count it here: the opener's counter never saw it, and a client
+                    # that gets no call is exactly the case an operator cannot debug unaided.
+                    self.unread += 1
                 if raw:
                     out.append(Event("reasoning", self._track(raw)))
         self.pending = []
@@ -1100,7 +1128,7 @@ class OutputParser:
                 self._call_end_checked = len(self.buf)
                 return -1
             self._call_end_checked = -1
-        return call_end(self.buf)
+        return call_end(self.buf, wrapper=self.recover)
 
     def _scan(self) -> list[Event]:
         """Advance the streaming view of the call body in self.buf (see stream_tools)."""
@@ -1231,7 +1259,7 @@ class OutputParser:
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 body = self.buf[len(CALL_START):]
-                end, think = call_end(body), body.find(THINK_END)
+                end, think = call_end(body, wrapper=self.recover), body.find(THINK_END)
                 if end >= 0 and (think < 0 or think >= end):
                     call = None
                     try:
@@ -1253,6 +1281,11 @@ class OutputParser:
                     self.buf = body[think:]
                     self.state = "reasoning"
                 elif len(body) > RCALL_MAX:          # a tag in the prose that never closes: stop holding the thinking back
+                    # #3441: if it opened like a call (a declared tool's name), it is a call that never
+                    # closed - its terminator was not the one the template uses.  It goes back as reasoning
+                    # text, and the opener's counter never saw it, so count it here.
+                    if self._opened_like_a_call(body):
+                        self.unread += 1
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf)))
                     self.buf = ""
@@ -1498,6 +1531,11 @@ class OutputParser:
             out += self._scan()                 # the output ended inside a call that was already announced
             if self.ss == "done":               # only its </tool_call> is missing: the call itself is whole
                 out.append(Event("tool_call", call=self.scall))
+            else:
+                # #3441: the call was announced but never finished - its terminator was not the one the
+                # template uses.  The buffer is dropped here, so the client gets neither a call nor the
+                # text; count it, or the failure is silent.
+                self.unread += 1
             self.buf = ""
             self._reset_scan()
             return out
@@ -1507,6 +1545,14 @@ class OutputParser:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
             text = CALL_START + self.buf if self.state in ("call", "json") and not self.bare else self.buf
+            if self.state in ("call", "json") and not self.bare:
+                # #3441: a block that opened like a call and came back as text.  The opener was fine, so the
+                # counter at the opener did not see it - but the client got no call either, and silence is the
+                # one thing an operator cannot debug.
+                self.unread += 1
+            elif self.state == "rcall" and self._opened_like_a_call(self.buf):
+                # #3441: the same, for a call inside the reasoning that never closed.
+                self.unread += 1
             out.append(Event(kind, text))
             self.buf = ""
         return out

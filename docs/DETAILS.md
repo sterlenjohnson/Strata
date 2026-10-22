@@ -1003,8 +1003,11 @@ print(r.choices[0].message.content)
 - **Tool calls in other forms (opt-in).** `"tool_call_recovery": true` in `strata-<model>.json` reads a call of a
   tool the request declared also when the model writes it as `<parameter=NAME>` instead of `<function=NAME>`, as JSON
   (`{"name": ..., "arguments": ...}`) inside `<tool_call>`, as a `<function=NAME>` block at the start of a line
-  without `<tool_call>` (outside code), or as a second call inside the same `<tool_call>` (without the switch the
-  second call's parameters merge into the first). Anything else in those forms stays the text it is. Measured on
+  without `<tool_call>` (outside code), as a second call inside the same `<tool_call>` (without the switch the
+  second call's parameters merge into the first), or **closed by the wrapper's own `</tool_call>` where the
+  template's `</function>` belongs** (the model wrote the template's form with the wrong terminator: the call's
+  parameters are complete, but the walk never finished, so the whole block came back as text and the client had
+  nothing to dispatch). Anything else in those forms stays the text it is. Measured on
   1,462 agent turns (Qwen3.8 under Claude Code, from signalnine/q27's drift corpus): 98.3% read as intended with it,
   92.9% without. Off by default, so what a client gets back is unchanged unless you turn it on.
 - **opencode's environment block in the user turn (opt-in).** opencode writes an `<env>` block (working directory,

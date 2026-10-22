@@ -8338,6 +8338,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     if not isinstance(recovery, bool):
         raise SystemExit(f"[strata] config \"tool_call_recovery\" must be true or false, not {recovery!r}")
     svc.tool_call_recovery = recovery
+    if recovery:
+        # A drifted call is otherwise dropped without a word, so say that the reading of it is on.
+        print("[strata] tool-call recovery on: a call of a declared tool is read even when the model "
+              "writes it in a form next to the template's (a <parameter=NAME> opener, JSON inside the "
+              "wrapper, a bare <function=>, a second call in the same wrapper, or the wrapper's own tag "
+              "where the call's </function> belongs)", flush=True)
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")
