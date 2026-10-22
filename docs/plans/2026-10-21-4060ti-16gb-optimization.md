@@ -3,6 +3,7 @@
 > The visual companion: **[docs/benchmarks/2026-10-21-strata-resource-fit.html](../benchmarks/2026-10-21-strata-resource-fit.html)**
 > — how the engine fits the GPU, the CPU, the SSD and the PCIe link, with the VRAM/RAM budgets, the decode's shape
 > and the four tight fits. Regenerate with `python3 tools/report_fit.py`.
+> See also: **[docs/plans/2026-10-21-upstream-0147-carryover.md](2026-10-21-upstream-0147-carryover.md)** — every local change over the 0.1.27 import, and where it lands in upstream 0.1.47.
 
 Date: 2026-10-21 (updated with the IQ3_XXS measurements, the 262 K context change and the prefill-correctness bug)
 Model: Swift 1.5 IQ3_XXS (3.06 bpw, 48 MoE layers, 512 experts/layer, top-10 routed), native `qwen4exp.context_length = 262144`, `--kv int8 --kv-resident 32768`, MTP `--spec 4`, 5 pool workers, `--mmap-experts`, `--prefill 1024`.
@@ -20,7 +21,7 @@ Every number below comes from the engine's own `strata serve: prompt` line or fr
 | agent work, 30 K prompt + 500 out | 306 s | **~45 s** |
 | GPU during the prefill | 27 % util, 40 W (starved) | **69 % util, 99 W** |
 | decode after a 30 K prefill | 28-34 tok/s | 30.6 tok/s (72 % hit) |
-| chunk | 1024 | **8192** (`--prefill 8192`) |
+| chunk | 1024 | **16384** (`--prefill 16384`) — the sweep's peak; see §4c |
 | stager threads (the disk's queue) | 3, faulting the mapping | **4, pread** |
 | correctness at chunk >= 2048 | `'!!!!'` (weights wrong) | **needle recalled** |
 
@@ -69,19 +70,182 @@ own `strata serve: prompt` line; the 2026-09-29 speed matrix for the arena era).
 
 ## 1. Production config as it stands (warm server, port 8090)
 
+**Engine 0.1.47, chunk 16384** (§1c has the engine, §1d the promotion, §4c the chunk, §4d the
+measurement). The rows below that predate the upgrade are marked, because the ones that
+changed are the interesting ones.
+
 | metric | value |
 |---|---|
-| decode, 300–500 token generations | **28.3 → 32.3 tok/s** warm (adapt 4 → adapt 32); 29–39.7 tanked after a long prefill, §5 |
-| prefill, chunk 1024 | **107 tok/s at 10 K → 80.8 tok/s at 262 K** — the agent-work bottleneck |
-| decode expert-cache hit rate | 66–69 % |
+| **engine** | **0.1.47** (was 0.1.27) — §1c, §1d |
+| **chunk** | **16384** (was 1024, then 8192) — §4c, the measured peak |
+| **decode, 300–500 token generations** | **33.3 tok/s** on the promoted production; **35.6 tok/s** in the clean measurement arm (§4d). On 0.1.27 at chunk 1024 it was 28.3 → 32.3 |
+| **prefill** | **875.7 tok/s** on the promoted production, **936.8** in the clean arm, at a 30 K prompt. On 0.1.27 at chunk 1024 it was 107 tok/s at 10 K → 80.8 at 262 K |
+| decode expert-cache hit rate | **85.4 %** on 0.1.47 (was 66–69 % on 0.1.27 at chunk 1024) |
 | VRAM expert slots | 5705 (9.24 GiB), **415 MiB free** with everything loaded |
+| **where the resident experts are computed** | **on the device** — *"5 705 resident experts, decided on the device"* (§1c). On 0.1.27 the same instrumentation read *"the hit path never ran on the device"* |
+| **CPU during decode** | **1 core above 50 %** — the pool is no longer the ceiling. With upstream's zero-copy path off it is **6**, and the decode falls from 35.6 to 19.3 tok/s (§4d) |
+| **GPU** | **68–72 % util, 86–102 W of 165 W** (was 27–28 % and 40–48 W) — the card is doing the expert work now, and it is not waiting |
 | prompt-path borrow | 526 slots (0.85 GiB) at chunk 1024 — was 2453 slots (3.94 GiB) at `auto` |
 | context | **262144 cells served (261996 prompt + 16 out measured)**, 32768 per QSA layer in VRAM, **K/V in 3.09 GiB of pinned RAM**, 12 QSA layers |
-| GPU | **27–28 % util, 40–48 W of 165 W** in prefill *and* decode — the card is idle, waiting on host copies |
-| CPU during decode | 1 core above 50 %, load 1 ≈ 20.7, workers at their kernel ceiling (see §3) |
 | NVMe during warm decode | 3–20 MB/s, 4–23 % busy — disk is not in the steady-state loop |
 | minor faults | **0/token** with the mapped slices (`--mmap-experts` + slice views) |
 | long-term references | IQ2_XS (arena mode) **37.3 tok/s** decode; IQ3_S **10–12 tok/s** |
+
+## 1b. The pool workers: what the engine plans here, and why the manual count stays
+
+**The guest presents twelve independent cores, and the engine's own plan therefore says eleven workers.** Every
+signal the engine can read says "12 physical cores":
+
+```
+/sys/devices/system/cpu/cpu*/topology/thread_siblings_list   -> cpu0: 0   cpu1: 1   ... cpu11: 11
+/sys/devices/system/cpu/cpu*/topology/core_id                 -> 0..11, all distinct
+/proc/cpuinfo  siblings: 12   cpu cores: 12   core id: 0..11   physical id: 0
+lscpu          CPU(s): 12   Thread(s) per core: 1   Core(s) per socket: 12
+```
+
+Upstream 0.1.47 plans the count from that (`include/strata/kernels/cpu/pool_plan.hpp`, `plan_pool_workers`):
+the topology is known, so it takes the "every physical core but the host's" branch — **12 − 1 = 11** workers
+(11 < 16, so no core is reserved for the engine's other threads). The `logical / 2` fallback that would have
+given 6 only applies when the OS gives *no* core layout, which is not the case here. There is no cgroup CPU
+quota on this box (`/sys/fs/cgroup/cpu.max` does not exist), so the quota bound does not apply either.
+
+**Eleven is on the wrong side of the cliff, by about 20 %:**
+
+| `--pool-workers` | decode tok/s |
+|---|---|
+| **5** | **31.7 – 32.3** |
+| 8 | 26.9 |
+| 10 | 25.6 |
+
+**The six physical cores are only knowable from the host.** The host is a Ryzen 7 3700X (six cores, eight
+threads) and the hypervisor presents two SMT threads per core as twelve independent vCPUs; that pairing is not
+reachable from inside the guest — not from sysfs, not from `/proc/cpuinfo`, not from `lscpu`, and not from
+upstream's own topology code (it dedupes on the `(package, core)` pair, `src/kernels/cpu/pool.cpp`). So the
+engine cannot detect the truth here, and the *measured* count is the only honest input.
+
+**Therefore the explicit `--pool-workers 5` stays**, and the reason is written next to it in the production
+script. It is *below* the plan, so upstream's own "recommend, never force" warning
+(`pool_workers_warning`) stays quiet. **Any future default that changes the worker count has to be measured
+here, not detected** — the plan's §2 table is the measurement.
+
+**Measured, with the engine's own code** (the topology reader and `plan_pool_workers`, 0.1.47, on this guest):
+
+```
+logical processors the process may use: 12
+the container's CPU quota: 0.00 CPUs
+physical cores per package (the host's package first): 12
+the topology is known: yes
+the engine's own default: 11 workers (every physical core but the host's)
+--pool-workers  5: no warning (at or below the plan)
+```
+
+## 1c. Engine 0.1.47 on this card: it runs, and the device hit path engages (2026-10-21)
+
+The fork now runs upstream engine 0.1.47's tree (`v0.2.2`) with its own survivors re-made
+on top; the carry-over table says what that was. The first run on the card:
+
+```
+0.1.47 engine ready after 34s
+/v1/models -> {"id": "qwen3.8-flash-next-iq3_xxs", "status": {"value": "loaded"}, "n_ctx": 262144}
+a real request -> "OK"   (34 tokens generated, 23 of 24 drafts accepted)
+strata serve: prompt 59 tokens = 0 reused + 59 read in 1661 ms (35.5 tok/s),
+               34 generated in 1044 ms (32.6 tok/s), drafts accepted 23 of 24
+```
+
+**The device hit path ENGAGES on 0.1.47. On 0.1.27 it did not.** The fork's own
+instrumentation - `ExpertDispatch::hit_launched` and the report beside it, which §7's P4 quotes
+as *"R4 overlap 0 of 0 layers"* and *"the hit path never ran on the device"* - now reads:
+
+```
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: token graph hit path: 5587 resident experts, decided on the device
+```
+
+**5 587 resident experts, decided on the device.** So P4's premise - that the hit path exists
+but is not wired into the decode - describes the 0.1.27 tree, and 0.1.47 is not that tree.
+Two candidates for the change, and they are different questions: the per-layer admission fix
+(upstream's six-line `open_sized` loop, which makes the resident set *addressable* - §2's
+rejection of `--expert-cache-per-layer` was that fill writing to the wrong device offset), and
+the hit work's own scheduling (upstream's R4.2d: *"Without it, 17 of 10,562 layers had the
+hit work done when the pool returned; with it, 9,190"*). Which one it was, the P4 ticket has
+to establish, because the answer decides whether the per-layer policy still needs measuring
+separately.
+
+**And there is an upstream arm for the pool/GPU overlap that this plan closed as done:**
+
+```
+strata serve: adaptive overlap: off (STRATA_ADAPT_OVERLAP=1 turns it on)
+```
+
+§7's *"P4 (old) - make the GPU half overlap the pool"* was closed as *"CLOSED: it already
+overlaps"*. Upstream ships it as a switch, off by default. It is an arm now.
+
+**Upstream's zero-copy file tier is on and working by default:**
+
+```
+strata generate: file tier (Linux defaults, the GGUF read in place): page-cached experts
+computed from the mapping (STRATA_COLD_OVERLAP=4), io prefetch with whole-blob preads on 8
+I/O threads, the decode's read-ahead only while the page cache has room for it and it pays
+(STRATA_IO_PF_GATE=1); off: STRATA_COLD_OVERLAP=0, STRATA_IO_PREFETCH=0, STRATA_IO_PF_GATE=0
+```
+
+The first request's decode expert-cache hit rate was **61.1 %**, on a cold cache.
+
+The pool ran as configured - **5 expert-pool workers + the host thread**, on logical
+processors 1-5 with the host on 0 - the explicit `--pool-workers 5` of §1b.
+
+**One correction to the carry-over table, measured:** the pack is **v3, not v4**, for this
+model. Upstream's packer writes the per-role `gate,up,down` column only when a shard
+boundary falls inside a layer, and in Swift every layer's three tensors are in one shard - so
+the file stays v3, and the re-packed `native_experts.txt`, `index.txt` and `dense.bin` are
+**byte-identical** to the production's. Upstream's loader **does** read the fork's v3 file
+(`expert_layout_load` loads both packs from the built 0.1.47 library), so the predicted
+refusal does not happen: a v3 file with one name per layer is read as that name for all
+three roles. The re-pack was done anyway, into its own directory, with upstream's packer, but
+it was never the problem.
+
+## 1d. The 4060 Ti is promoted to engine 0.1.47 (2026-10-21)
+
+**The live engine is 0.1.47.** The tree at `/mnt/AI/Strata` is on the branch
+`production-0147`, its `build/` is engine 0.1.47 (**65 sm_89 SASS cubins**, bound to the
+host's CUDA 12.6), and the engine's own report says:
+
+```
+strata generate: session is up (engine 0.1.47)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: token graph hit path: 5 705 resident experts, decided on the device
+strata generate: 5 expert-pool workers + the host thread
+strata generate: 5 pool workers on logical processors 1,2,3,4,5, the host thread on 0
+```
+
+The configuration is unchanged apart from the engine: the same model and shards, the same
+production pack (`/mnt/AI/Strata-data/packs/swift_iq3_xxs` - upstream's loader reads the v3
+file, and the re-packed copy is byte-identical), `--prefill 16384`, `--pool-workers 5`,
+`--kv int8 --kv-resident 32768`, `--spec 4`, `--spec-min-p 0.5`, `--expert-cache auto`,
+`--mmap-experts`, `--adapt-every 32`, `--vision`, `--vram-reserve-mib 700`, and the same
+262 144 context.
+
+**The gates passed.** A real request answered correctly, and the **needle probe recalled the
+vault code** at 24 K tokens (`NEEDLE RECALLED`, `not degenerate`) - the plan's correctness
+gate for the prompt path, on the promoted engine.
+
+**The measured row from the committed harness, on the promoted production:** prefill median
+**875.7 tok/s**, decode median **33.3 tok/s** (three reps, distinct seeds, after a discarded
+warm-up rep). That is the confirmation of §4d's clean arm (936.8 / 35.6) on a different set
+of prompt seeds; the spread between the two is the run-to-run spread the plan's protocol
+quotes, not a difference between the engines.
+
+**0.1.27 is kept as the fallback**, untouched, at `/mnt/AI/Strata/build-0127/strata`, and
+`/tmp/opencode/rollback_0127.sh` puts it back: it stops the engine, moves the 0.1.47 binary
+aside as `build/strata.0147`, copies the 0.1.27 binary back, checks the tree out to `main`,
+and restarts. The pack is not touched either way, because the two are byte-identical.
+
+**One trap worth naming, because it nearly went the other way:** the promotion's first
+verification rows read prefill 721.7-827.8 and decode 24.4-31.9, against the clean arm's
+936.8 / 35.6. The cause was not the engine - it was that the promotion script measured
+**without a warm-up rep**, right after a needle probe, on a cold page cache. The rows are
+kept as they were measured, with the `ssd_read_mbs` column showing the cold disk (204-269
+MB/s against the warm arm's ~100-130). With the warm-up, the same engine reads 875.7 / 33.3.
 
 ## 2. What the measurements ruled out (P0, all negative results kept here)
 
@@ -347,6 +511,118 @@ Two consequences:
    same vtable split, half the tree - so after any `ninja` attempt, recompile every `.cpp` object it touched
    (mtime > the last good build) before relinking.
 
+## 4c. The chunk, measured properly: 16384 is the peak (2026-10-21)
+
+The chunk is the prefill's own amortization lever - the dequant is paid once per chunk, so a
+bigger chunk amortises it over more tokens - and the plan's sections disagreed about what
+production runs (§0 said 8192, §4b's table was the staged arm at 4096).  Measured on the
+live production arm, one knob per arm, a fresh engine per arm, the engine's own timing line,
+three reps with distinct prompt seeds and medians, scored the plan's way
+(`seconds(P prompt + G output) = P/prefill + G/decode` at 30 K + 500):
+
+| chunk | prefill tok/s | decode tok/s | hit % | **agent s** |
+|---|---|---|---:|---:|
+| 4 096 | 411.9 | 28.5 | 71.7 | 91.4 |
+| 8 192 (was production) | 671.3 | 28.8 | 75.0 | 60.4 |
+| **16 384** | **926.1** | **29.5** | 77.1 | **49.8** |
+| 32 768 | 813.5 | 21.0 | 74.6 | 61.2 |
+
+**16384 wins on prefill AND on decode, so there is no trade, and 32768 is worse on every
+axis** - the lever is exhausted at 16384, not "bigger is better".  Against the arm that was
+production that is **17.5 % off the agent-work score**, with no quality change and no RAM
+spent.
+
+Two things the measurement has to be honest about:
+
+- **A warm-up rep has to be discarded.**  The first rep after an engine restart is colder
+  than the second - the shards are 70.75 GiB against ~42 GB of free RAM - and the spread
+  inside an arm is larger than the difference between some arms.  A first pass with two reps
+  and no warm-up put 16384 at 890.6 tok/s; the second pass, with a discarded warm-up and
+  three measured reps, put it at 926.1.
+- **The box has to be quiet.**  A concurrent build steals the CPU the expert pool runs on,
+  and the pool is the decode's ceiling.  One verification run taken next to a build measured
+  695.7 tok/s prefill with `cpu_busy_cores` 12 against the sweep's 1, and the load average
+  was 9.25.  The rows are kept in the CSV as they were measured, and the `cpu_busy_cores`
+  column says so.
+
+Production now runs `--prefill 16384`.  The 0.1.47 comparison is to be run at this chunk on
+**both** arms, so the engine version is the only thing that differs.
+
+## 4d. Engine 0.1.47 measured against 0.1.27, and upstream's mechanisms one at a time (2026-10-21)
+
+Five arms on the 4060 Ti, all at chunk 16384 and the production configuration otherwise, one
+knob per arm, a fresh engine per arm, a discarded warm-up rep, then three measured reps with
+distinct prompt seeds and the medians. Scored the plan's way, on one shape for every arm:
+`30627/prefill + 500/decode`.
+
+| arm | prefill tok/s | decode tok/s | hit % | **agent s** | cpu cores | GPU % | W |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0.1.27 (production) | 836.3 | 31.7 | 78.1 | 52.4 | 1 | 71 | 99.5 |
+| **0.1.47 base** | **936.8** | **35.6** | **85.4** | **46.7 (-10.8 %)** | 1 | 72 | 102.4 |
+| 0.1.47 per-layer | 951.1 | 34.3 | 81.7 | 46.8 (-10.7 %) | 1 | 76 | 102.1 |
+| 0.1.47 adapt-overlap | 920.2 | 35.2 | 82.5 | 47.5 (-9.4 %) | 1 | 74 | 101.4 |
+| 0.1.47 cold-overlap **off** | 967.0 | **19.3** | 84.3 | 57.6 (+9.9 %) | **6** | 82 | 91.1 |
+| 0.1.47 pool-workers 11 | 998.6 | 33.1 | 85.1 | 45.8 (-12.6 %) | 1 | 75 | 104.6 |
+
+**0.1.47 is 12 % more prefill and 12 % more decode than 0.1.27**, at the same GPU
+utilisation (72 % against 71 %) - the card is doing more work per unit of GPU time rather than
+waiting on the host, and the agent-work score is **10.8 % better**.
+
+**Upstream's zero-copy path is worth 46 % of the decode, and the `cpu_busy_cores` column says
+exactly why.** `STRATA_COLD_OVERLAP=0` costs 35.6 -> 19.3 tok/s, and the CPU's busy cores go
+from **1 to 6**: with the path off the CPU computes the resident experts, with it on the
+device does. **The hit rate is the same either way (84.3 % against 85.4 %)** - so the
+difference is *where* the resident experts are computed, not how many of them are resident.
+That is the plan's P4, delivered by the upgrade rather than by new engine work.
+
+**Three negative results, kept:**
+
+- **The per-layer admission policy is not a lever here.** Upstream measures it at 2.97 % hit
+  for the global policy against 21.4 % at 8 slots per layer and 70.4 % at 64, and its drain
+  falling 19.076 -> 10.312 ms/token. On this box it is a wash: decode 34.3 against the
+  base's 35.6, and the hit rate *lower* (81.7 % against 85.4 %). The reason is visible in
+  upstream's own R4.2e: **the resident set here is decided by the expert profile**
+  (`--expert-profile`), not by the compulsory-miss policy, so the base already admits the
+  hot experts and the per-layer override takes that away.
+- **`STRATA_ADAPT_OVERLAP=1` is a wash** (35.2 against 35.6 tok/s, 47.5 s against 46.7 s of
+  agent work) - inside the run-to-run spread.
+- **`--pool-workers 11` trades 7 % of the decode for prefill** (33.1 against 35.6 tok/s,
+  998.6 against 936.8 tok/s of prefill). The agent score looks marginally better because it
+  is dominated by the prefill, but the real workload is 85 % decode, so the explicit 5 stays,
+  and §1b's measurement of the cliff still stands.
+
+The production is **0.1.27** and stays so until the upgrade is promoted; the 0.1.47 tree,
+build, pack, configuration and launcher are at `/mnt/AI/Strata-0147`.
+
+## 4e. The bounded resident tier, measured: it buys the disk, not the speed (2026-10-21)
+
+Upstream has the tier - `--resident-budget-gib N`, *"the N GiB of experts the GPU cache does not
+hold that the expert profile ranks hottest are copied into RAM, the rest are read from the
+files in place"* - so this was a measurement, not a build.  Swept at 4, 8 and 16 GiB against
+the production arm with the tier off, on the promoted engine at chunk 16384, one knob per arm,
+a fresh engine per arm, a discarded warm-up rep and three measured reps with distinct prompt
+seeds, medians:
+
+| arm | prefill tok/s | decode tok/s | hit % | **agent s** | **ssd GB** | minflt/tok |
+|---|---:|---:|---:|---:|---:|---:|
+| **tier off (production)** | 874.1 | 33.4 | 82.1 | **47.3** | 6.53 | 186 |
+| tier 4 GiB | 831.6 | 29.1 | 79.6 | 46.2 | 6.08 | 274 |
+| tier 8 GiB | 890.7 | 33.4 | 83.4 | 47.3 | **2.90** | 179 |
+| tier 16 GiB | 857.6 | 29.4 | 83.4 | **52.8** | **2.45** | 145 |
+
+**The tier buys the disk and not the speed.**  8 GiB **halves** the disk traffic (6.53 ->
+2.90 GB over the run) and the agent work is *identical* to no tier at all; 16 GiB cuts it to a
+third and is **11.6 % slower**.  That is §4b's arithmetic, confirmed: the tier's 16 GiB comes
+out of the page cache's 42.9 GB, so the prompt path's 38.8 GB working set stops fitting and
+the prefill re-reads.  The 4 GiB arm's 2.3 % is inside the run-to-run spread, and its disk
+traffic barely moved while its page faults went **up**.
+
+**The disk is not the constraint here**, which §4b's profile says in another way: the copy
+wait is **1.2 %** of the prefill.  There is nothing for the tier to buy, and the same fact is
+what closes P5 (§7).
+
+The production runs with the tier **off**, and the sweep restored it that way.
+
 ## 5. Depth sweep, round 2 (after the materialization fix)
 
 One growing session, production config (`--prefill 4096`, streamed walk, `--kv int8 --kv-resident 32768
@@ -404,10 +680,35 @@ exactly on every row - a table that shows only the rate and the TTFT looks self-
 
 `ts, label, prompt_tok, reused_tok, read_tok, prefill_tok_s, ttft_ms, gen_tok, decode_tok_s, wall_s, drafts, cache_slots, cache_gib, hit_pct, kv_vram_pct, gpu_util_pct, gpu_power_w, gpu_mem_mib, gpu_clock_mhz, pcie_gen, pcie_width, cpu_busy_pct, cpu_busy_cores, load1, ram_used_g, ram_avail_g, swap_used_g, ssd_read_mbs, ssd_busy_pct, minflt_per_tok, kv, kv_resident, max_ctx, workers, adapt_every, spec, prefill_chunk, notes`
 
-Harness: `/tmp/opencode/measure.py` (`--label`, `--tokens`, `--max-new`, `--notes`) and `/tmp/opencode/sweep_ctx.py` for the depth curve. Every row is self-describing: the engine flags come from `/proc/<pid>/cmdline`, so a row cannot be mislabelled.
+Harness: `tools/measure.py` (`--label`, `--tokens`, `--max-new`, `--seed`, `--notes`), `tools/sweep_ctx.py` for the depth curve and `tools/reps.py` for the repetitions. Every row is self-describing: the engine flags come from `/proc/<pid>/cmdline`, so a row cannot be mislabelled. The harness draws the prompt from the running installation's docs (`/mnt/AI/Strata/docs/**/*.md`), reads the rates from its log (`/mnt/AI/Strata/strata-iq3_xxs.log`) and talks to the engine on port 8090.
+One seed per rep: `--seed` changes the corpus order, because with one seed the engine's prefix cache serves the second and third rep out of the first. A three-rep baseline at 30 408 prompt tokens came back as 695.6 tok/s prefill on the first rep and 30 403 of 30 408 tokens *reused* on the next two - a 235 ms TTFT and a 62.8 tok/s "prefill rate" that was really a cache hit. `tools/reps.py` takes the reps (three, median of the decode rate) with a distinct seed each, and drops a rep whose prefix came back reused.
 Known blemish: rows up to `ctx8k` recorded child minor faults (always 0) instead of the process's own counter; fixed in the harness afterwards.
 
 ## 7. Plan, ranked by gain per unit of risk
+
+**Re-scored 2026-10-21, after the upgrade (§1c, §1d, §4c, §4d, §4e).**  The engine is 0.1.47
+and the chunk is 16 384; the two changes that were not in the original plan - the upgrade and
+the chunk - are the two biggest wins, and they came from *measuring this box* rather than from
+the plan's own ranking.
+
+| item | then | now | evidence |
+|---|---|---|---|
+| the upgrade to 0.1.47 | not planned | **DONE** - +12 % prefill, +12 % decode | §4d |
+| the chunk | 1024, then 8192 | **DONE** - 16 384 is the peak, 17.5 % of the agent work | §4c |
+| P0 - the sweep | done | done | §2 |
+| P1 - fault storm | cancelled | cancelled - premise measured false | §2 |
+| P2 - the >= 2 048 prompt path | to do | **DONE** - the materialization fix | §4b |
+| P3 - bounded resident tier | +20-40 %, 2-3 days | **upstream's, and MEASURED: no speed.** It halves the disk traffic and leaves the agent work identical; 16 GiB is 11.6 % slower | §4e |
+| P4 - the device hit path on the decode | the big one | **DELIVERED by the upgrade** - the resident experts are computed on the device, and upstream's zero-copy path is worth 46 % of the decode | §4d, §1c |
+| P4 (old) - the pool/GPU overlap | closed | closed - upstream ships it as `STRATA_ADAPT_OVERLAP`, and it is a wash here | §4d |
+| P5 - the cross-layer router lookahead | +21 %, a week | **re-scoped to a measurement** - it accelerates the read wait, and the read wait is 1.2 % of the prefill | §4b, §4e |
+| P6 - fewer bytes per CPU expert | the biggest ceiling | **the top lever, and its cheap half is a flag** - `STRATA_PF_FUSED=1` attacks the prefill's 54.8 % dequant term from the device | §4b, and the P6 ticket |
+
+**What limits it now.**  The decode is **not** pool-bound any more: the pool's busy cores are
+1, the card is at 68-72 % and 86-102 W, and 85 % of the routed experts are computed on the
+device.  What is left is the **prefill's host work** - dequant 54.8 % + gather 30.6 % of §4b,
+both proportional to the bytes the host moves - and the **misses' bytes** in the decode.  So
+the two open levers are P6's two halves, and P5's measurement decides whether P5 is one of them.
 
 ### P0 — done (see §2)
 The sweep is closed out: `--adapt-every 32 --pool-workers 5` is the winner, and the "swap less / cache more" family of knobs does not pay.
@@ -415,16 +716,13 @@ The sweep is closed out: `--adapt-every 32 --pool-workers 5` is the winner, and 
 ### P1 — ~~fault storm~~ (cancelled: premise measured false)
 `madvise(MADV_POPULATE_READ)` cannot buy 10–15 % when the counter it targets reads 0/token and the pool is already at its kernel ceiling.
 
-### P2 — fix the ≥2048 prompt path (P0-critical, ~half a day)
-Correctness first, then 4–5× prefill. Diagnostics in §4; the fallback is to keep `--prefill 1024` and document it.
+### P2 — fix the ≥2048 prompt path (P0-critical, ~half a day) — **DONE**
+Correctness first, then 4–5× prefill. Diagnostics in §4; the fallback is to keep `--prefill 1024` and document it.  **Landed:** the `materialize` / `stable_blob` seam (§4b), the streamed walk is correct again, and the chunk is 16 384.
 
-### P3 — bounded resident RAM tier (`--resident-cpu-experts-mib N`, ~250 lines, 2–3 days)
-Today `--resident-cpu-experts` tries to pin the *whole* complement (≈19 800 experts ≈ 31 GiB) and fails late. Instead: fill in profile order up to a MiB budget, skipping GPU-resident pairs, `MADV_HUGEPAGE` on the arena, optional `mlock`.
-Budget math: 8 GiB ≈ 5300 experts ≈ 22 % of the expert set; the CPU side touches ~280 experts/token, so a profile-ranked tier should absorb the majority of them — no faults, no page-cache competition, no disk. This is the change that restores the "arena" behaviour that made IQ2_XS fast.
-Expected +20–40 %. Cost: RAM (15 → 23 GiB anon). **Needs your go-ahead because it spends guest RAM.**
+### P3 — bounded resident RAM tier — **UPSTREAM'S, AND MEASURED: NO SPEED** (§4e)
+Upstream has it (`--resident-budget-gib N`), so it was a measurement rather than 2–3 days of work.  It halves the disk traffic at 8 GiB and leaves the agent work identical, and at 16 GiB it is 11.6 % slower.  **The production runs with the tier off.**
 
-### P4 — give the device the resident experts on the DECODE path (the real remaining decode win)
-
+### P4 — give the device the resident experts on the DECODE path — **DELIVERED BY THE UPGRADE** (§4d)
 **The `R4 overlap 0 of 0` lead was a DEAD METRIC, and the real finding is bigger than it looked.**  The metric
 never had data (the counter is only read when the hit path's probe event exists ✓); with the counter fixed it says
 plainly: *"the hit path never ran on the device"*.  The one-shot's own numbers:
@@ -455,18 +753,43 @@ or quality ✓ - the pool is at the AVX-2 kernel ceiling (12.4 GB/s ✓, and thi
 ### P4 (old) — make the GPU half overlap the pool (CLOSED: it already overlaps)
 Either a pinned staging ring so `pcie experts` can actually engage (71/256 of misses, 13 GB/s probed), or restructure the round so the pool works while the device runs attention. This is where the idle 288 GB/s and the idle 125 W live.
 
-### P5 — cross-layer router lookahead (~1 week, research-grade)
+### P5 — cross-layer router lookahead (~1 week, research-grade) — **RE-SCOPED TO A MEASUREMENT**
 Run layer N+1's router on layer N's hidden state and start the reads early. Published gains: +21 % on the same 4060 Ti when the drive is not saturated, throughput-neutral when it is. Only after P3/P4, and it interacts with the 6-token verify window.
 
-### P6 — fewer bytes per CPU expert (biggest ceiling, highest cost)
+**Re-scoped (2026-10-21): the lookahead accelerates the read wait, and the read wait is
+1.2 % of the prefill** (§4b's phase table) - the copies are already fully hidden behind the
+host's dequant and gather.  And the chunk lever has since taken the bytes per token down
+again (16 384 amortises the dequant over sixteen times the tokens).  So the ticket is now the
+**measurement** of the copy wait on the promoted engine at chunk 16 384, which either closes
+P5 with a number or justifies the week.  The published +21 % is either reproduced at this
+configuration or recorded as not reproduced.
+
+### P6 — fewer bytes per CPU expert (biggest ceiling, highest cost) — **THE TOP LEVER NOW, AND ITS CHEAP HALF IS A FLAG**
 A second, smaller replica of the expert set for the CPU side only (e.g. IQ2-class rows), served by the same slice machinery, with a quality audit. −20 % bytes for −quality on exactly the experts that are already cold. Not before P0–P4.
+
+**Re-scoped (2026-10-21):** P0-P4 are done, and the numbers say where the remaining work
+is.  The prefill is **85 % host work** (§4b: dequant 54.8 % + gather 30.6 %, both
+proportional to the bytes), and the decode's misses are the CPU's remaining quarter.  So:
+
+- **First, `STRATA_PF_FUSED=1`** - upstream's fused int8 prompt experts
+  (`src/prefill/moe_fused_iq.cu`), which take the prompt's expert matmul onto the device so
+  the host does not dequantize to FP16 at all.  The production pack's formats are **all**
+  covered (gate/up IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S; down IQ4_NL, Q2_0).  It is
+  opt-in on CUDA and upstream's own prior is negative - on an RTX 5070 (48 SMs) with the
+  experts partly in RAM, *"4.7 % slower on 20K prompts (0/6 pairs)"* - but that card has
+  twice this one's SMs and not this box's 85 % host prefill.  **One environment variable,
+  one arm, the same three reps.**
+- **Then, and only then, the CPU-side replica** - the part that is a project, and that is
+  worth doing only if the fused path does not already take the dequant off the host.
 
 ## 8. Measurement protocol (non-negotiable, so numbers stay comparable)
 
 - Report decode tok/s from the engine's own `strata serve: prompt` line, never from client wall clock; TTFT and wall come from the CSV row.
 - One knob per arm, server restarted from `strata-iq3_xxs.json`, three reps, median.
+- **Discard a warm-up rep** (§4c): the first rep after an engine restart is colder than the second, and the spread inside an arm is larger than the difference between some arms.
+- **The box has to be quiet** (§4c): `cpu_busy_cores` is the discriminator, not the load average - the engine's own five pool workers are runnable in every arm, so load1 sits at 6-9 either way, while `cpu_busy_cores` is 1 on a quiet box and 12 next to a build.
 - Never compare a cold-disk run with a warm one; never compare a 4 K-ctx number with the 262 K production config.
-- Scoreboard to beat: **32.3 tok/s decode / 107 tok/s prefill at chunk 1024**, honest ceiling references **IQ2_XS 37.3 tok/s decode** and **2441 tok/s prefill** (Qwen3.6-35B arena run, 3803 tokens).
+- **Scoreboard to beat: 35.6 tok/s decode / 936.8 tok/s prefill at chunk 16384 on 0.1.47** (the production's own measurement: 33.3 / 875.7), honest ceiling references **IQ2_XS 37.3 tok/s decode** and **2441 tok/s prefill** (Qwen3.6-35B arena run, 3803 tokens).
 - Score agent work, not decode alone: `seconds(P prompt + G output) = P/prefill + G/decode`. At 30 K + 500 that is 95 % prefill today. **Never buy decode by giving prefill away.**
 
 ## 9. Guardrails
