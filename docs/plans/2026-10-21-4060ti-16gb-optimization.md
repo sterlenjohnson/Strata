@@ -3,6 +3,7 @@
 > The visual companion: **[docs/benchmarks/2026-10-21-strata-resource-fit.html](../benchmarks/2026-10-21-strata-resource-fit.html)**
 > — how the engine fits the GPU, the CPU, the SSD and the PCIe link, with the VRAM/RAM budgets, the decode's shape
 > and the four tight fits. Regenerate with `python3 tools/report_fit.py`.
+> See also: **[docs/plans/2026-10-21-upstream-0147-carryover.md](2026-10-21-upstream-0147-carryover.md)** — every local change over the 0.1.27 import, and where it lands in upstream 0.1.47.
 
 Date: 2026-10-21 (updated with the IQ3_XXS measurements, the 262 K context change and the prefill-correctness bug)
 Model: Swift 1.5 IQ3_XXS (3.06 bpw, 48 MoE layers, 512 experts/layer, top-10 routed), native `qwen4exp.context_length = 262144`, `--kv int8 --kv-resident 32768`, MTP `--spec 4`, 5 pool workers, `--mmap-experts`, `--prefill 1024`.
