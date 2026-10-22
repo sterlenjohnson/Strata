@@ -4595,6 +4595,15 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
     }
     if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
+    // STRATA_DBG_BLOB: where an expert's bytes came from - the RAM copy, the mapping or a staged read - and whether
+    // the source says the pointer is pinned (the copy engine may DMA it).  The first eight blobs only.
+    if (std::getenv("STRATA_DBG_BLOB") != nullptr && reads_.load(std::memory_order_relaxed) < 8) {
+        std::fprintf(stderr, "strata dbg: blob l%lld e%lld ready=%d host=%p off=%llu -> %p pinned=%d\n",
+                     (long long) layer, (long long) expert, (int) complement_ready_, (const void*) complement_host_,
+                     (unsigned long long) (index < complement_offsets_.size() ? complement_offsets_[index] : 0ull),
+                     (const void*) result, (int) pinned(layer, expert));
+        std::fflush(stderr);
+    }
     return result;
 }
 
@@ -5219,6 +5228,17 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     if (phase == HitPhase::Launch) {
         d.decided = false;
         d.hit_pending = false;
+        if (d.layers < 3) {
+            // the hit path's own state, before it decides anything: what the pointers are and whether the path is
+            // wired up at all.  "R4 overlap 0 of 0" means the counter never ran, so this is how that is told apart.
+            std::fprintf(stderr, "strata dbg: hit path layer %lld: ready=%d cache=%p base=%p parts=%p out=%p mixed=%p "
+                         "scratch=%p q8=%p scale=%p slot=%p dst=%p ids=%p k=%lld\n", (long long) d.layers,
+                         (int) d.hits_ready(), (const void*) d.cache, (const void*) d.cache_base, (const void*) d.parts_out,
+                         (const void*) d.hit_out, (const void*) d.mixed, (const void*) d.hit_scratch,
+                         (const void*) d.x_q8_0_hit, (const void*) d.x_q8_0_hit_scale, (const void*) d.d_slot,
+                         (const void*) d.d_dst, (const void*) ids, (long long) k);
+            std::fflush(stderr);
+        }
         if (!d.hits_ready() || ids == nullptr || k <= 0) return;
         if ((int64_t) d.is_hit.size() < k) d.is_hit.resize((size_t) k);
 
@@ -5299,6 +5319,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             strata::kernels::moe_hit_grouped_s2(d.cache_base, d.d_slot, d.d_dst, d.n_hits, d.cache_blob,
                 d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);
         d.hit_pending = true;
+        ++d.hit_launched;   // the work is ON the device now: this is the counter the "R4 overlap" report needs
         if (d.hit_done != nullptr) cudaEventRecord((cudaEvent_t) d.hit_done, cs);
         // The A/B arm: ONE driver entry here, and nothing else changes.  If the work was waiting for the host
         // to enter the driver, this is what lets it start while the pool runs.

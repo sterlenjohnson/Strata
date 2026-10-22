@@ -4339,11 +4339,11 @@ class Service:
         return req
 
     def start_telemetry(self):
-        """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
+        """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s and the
+        engine's own numbers (decode hit rate, draft acceptance) beside the hardware's."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
-            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+            self.telemetry = Telemetry(extra=self._telemetry_extra,
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -4351,6 +4351,20 @@ class Service:
                 # #1317: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt chunk on a
                 # slow card keeps the GPU at work while the host thread sleeps)
                 self.engine.gpu_busy = lambda: (self.telemetry.snapshot()["now"].get("gpu_util") or 0) >= 10
+
+    def _telemetry_extra(self):
+        """This second's own numbers for the hardware history: tok/s, the decode expert-cache hit rate and how many
+        of the speculative drafts were accepted - the three that decide how fast decode runs."""
+        out = {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
+               "prefill_tok_s_mean": self._prefill_tok_s_mean()}
+        last = getattr(self.engine, "last", None) or {}
+        hit, look = last.get("hits"), last.get("lookups")
+        if hit is not None and look:
+            out["expert_hit"] = round(100.0 * hit / look, 1)
+        off, acc = last.get("drafts_offered"), last.get("drafts_accepted")
+        if off:
+            out["draft_accept"] = round(100.0 * (acc or 0) / off, 1)
+        return out
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:

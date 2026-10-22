@@ -569,6 +569,7 @@ struct ExpertDispatch {
     // pool - queries it: SUCCESS means the GPU finished while the CPU was working, NOT-READY means it had not.
     // Same shape as the doorbell's `rings_mid_graph`, and for the same reason.
     void* hit_done = nullptr;      ///< cudaEvent_t, created at session setup
+    int64_t hit_launched = 0;      ///< layers where the hit work was LAUNCHED on the device
     int64_t hit_ready = 0;         ///< layers where the hit work was DONE by the time the pool returned
     int64_t hit_late = 0;          ///< layers where it was not
     /// The candidate fix, as an A/B arm: enter the driver once right after the hit launch.  If submission is

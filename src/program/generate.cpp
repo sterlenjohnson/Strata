@@ -16638,8 +16638,15 @@ int main(int argc, char** argv) {
         if (o.expert_cache > 0) {
             const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t hl = drive.d.hit_ready + drive.d.hit_late;
-            std::printf("%-24s %lld of %lld layers the hit work was DONE when the pool returned\n",
-                        "  R4 overlap", (long long) drive.d.hit_ready, (long long) hl);
+            // "0 of 0" means the counter never ran, not that nothing overlapped: say which it was
+            if (drive.d.hit_launched == 0)
+                std::printf("%-24s the hit path never ran on the device (no launches to observe)\n",
+                            "  R4 overlap");
+            else
+                std::printf("%-24s %lld of %lld layers the hit work was DONE when the pool returned "
+                            "(%lld layers launched it)\n",
+                            "  R4 overlap", (long long) drive.d.hit_ready, (long long) hl,
+                            (long long) drive.d.hit_launched);
             std::printf("%-24s %lld of %lld = %.4f      (%lld admitted, %lld refused, cache %.4f%% full)\n",
                         "  R4 expert-cache hits", (long long) drive.d.cache_hits, (long long) look,
                         look > 0 ? (double) drive.d.cache_hits / (double) look : 0.0,

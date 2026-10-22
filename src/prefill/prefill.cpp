@@ -60,6 +60,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -530,6 +531,14 @@ struct Alloc {
 // left the GPU without queued work while each ~2 MB memcpy ran (~15 s of a 32K prompt on IQ3_S).  Job j - a layer's
 // j-th unpinned expert, in launch order - lands in host buffer j % kRing, which is free again once the DMA of job
 // j - kRing (recorded by the launching thread, `issued`) is done.
+//
+// The prompt path's own counters, for the STRATA_PREFILL_DBG line: how many experts the device cache already had,
+// how many the copy engine read straight from a pinned blob, how many the stager copied (and how long that took),
+// and how many bytes the copies moved.  Diagnostics only: they never steer anything.
+std::atomic<long long> g_n_res{0}, g_n_pin{0}, g_n_job{0}, g_n_mat{0}, g_n_plain{0}, g_n_walk_miss{0};
+std::atomic<long long> g_mat_us{0};        ///< the stager's copy time, in microseconds
+std::atomic<unsigned long long> g_mat_bytes{0};
+
 struct Stager {
     // D-5: the pinned ring's depth (STRATA_STAGER_RING, default 16) - how far the host copies can run ahead of the
     // DMAs of the unpinned experts' blobs
@@ -634,17 +643,30 @@ struct Stager {
                 int32_t rl[kMaxBatch], re[kMaxBatch];
                 uint8_t* rd[kMaxBatch];
                 size_t nr = 0;
+                size_t moved = 0;
                 core::ExpertSource* from = nullptr;
+                const auto tm0 = Clock::now();
                 for (int i = j; i < j + k; ++i) {
                     const Job& jb = jobs[(size_t) i];
-                    if (jb.from == nullptr) { std::memcpy(buf[i % kRing], jb.src, jb.bytes); continue; }
+                    if (jb.from == nullptr) {
+                        std::memcpy(buf[i % kRing], jb.src, jb.bytes);
+                        moved += jb.bytes;
+                        ++g_n_plain;
+                        continue;
+                    }
                     from = jb.from;
                     rl[nr] = jb.l; re[nr] = jb.e; rd[nr] = buf[i % kRing]; ++nr;
+                    moved += jb.bytes;
+                    ++g_n_mat;
                 }
                 if (nr > 0 && !from->copy_blobs(rl, re, rd, nr)) {
                     std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
                     std::abort();
                 }
+                // the copies' own time and bytes, for the STRATA_PREFILL_DBG line
+                g_mat_us.fetch_add((long long) std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - tm0).count(),
+                                   std::memory_order_relaxed);
+                g_mat_bytes.fetch_add(moved, std::memory_order_relaxed);
                 for (int i = j; i < j + k; ++i) ready[(size_t) i].store(1, std::memory_order_release);
                 active.fetch_sub(1, std::memory_order_acq_rel);
             }
@@ -2926,7 +2948,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 seq_start[(size_t) l] = seq.size();
                 if (ps_on) m.pp->pseq_start[(size_t) l] = m.pp->pseq.size();
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
-                    if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                    if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) {
+                        ++g_n_res;   // the device cache already has it: the walk does not stream it
+                        continue;
+                    }
                     if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
                     int job = -1;
                     const uint8_t* b = nullptr;
@@ -2947,7 +2972,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         if (!m.src->pinned(l, e)) {
                             job = (int) js.size();
+                            ++g_n_job;
                             js.push_back({b, (size_t) lay0.blob_bytes(l)});
+                        } else {
+                            ++g_n_pin;   // a pinned, stable blob: the copy engine reads it, no host copy
                         }
                     }
                     seq.push_back({(int32_t) l, e, b, job});
@@ -2956,6 +2984,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (int64_t l = LE; l <= g.n_layers; ++l) {
                 seq_start[(size_t) l] = seq.size();
                 if (ps_on) m.pp->pseq_start[(size_t) l] = m.pp->pseq.size();
+            }
+            if (std::getenv("STRATA_PREFILL_DBG") != nullptr) {
+                // the streamed walk's plan: how many experts it will stream, how many of them the copy engine may
+                // read straight from a pinned blob and how many the stager has to copy - and whether the stable
+                // blobs are DISTINCT (one pointer shared by two experts would copy the wrong weights, fast and wrong)
+                size_t n_pin = 0, n_job = 0;
+                std::unordered_set<const uint8_t*> distinct;
+                for (const auto& en : seq) {
+                    if (en.blob != nullptr) { ++n_pin; distinct.insert(en.blob); }
+                    else ++n_job;
+                }
+                std::fprintf(stderr, "strata dbg: stream plan: %zu entries, %zu pinned (%zu distinct), %zu copied by "
+                             "the stager, %zu layers, ring %d, chunk %lld\n", seq.size(), n_pin, distinct.size(), n_job,
+                             (size_t) (LE - LB), m.ring, (long long) T);
+                for (size_t i = 0; i < seq.size() && i < 4; ++i)
+                    std::fprintf(stderr, "  l%d e%d blob %p job %d\n", (int) seq[i].l, (int) seq[i].e,
+                                 (const void*) seq[i].blob, (int) seq[i].job);
+                std::fflush(stderr);
             }
             m.stager->start(std::move(js));
         }
@@ -4696,6 +4742,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (!group_gather || gg_nslots == 0) give_back(consumed);   // its group was gathered
                                 } else {
                                     const bool r0 = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+                                    // STRATA_PREFILL_DBG: the routing picked an expert the streamed walk did not have.
+                                    // The resident branch reads device_slot(host_res[...]), and host_res is -1 for a
+                                    // non-resident expert - so this is where a walk that streamed the wrong set shows.
+                                    if (static const bool dbg_stream = std::getenv("STRATA_PREFILL_DBG") != nullptr; dbg_stream) {
+                                        static int dbg_stream_hits = 0;
+                                        if (dbg_stream_hits < 8) {
+                                            ++dbg_stream_hits;
+                                            std::fprintf(stderr, "strata dbg: stream walk miss: layer %lld expert %d "
+                                                         "host_res %d (order %zu, seq %zu of %zu)\n", (long long) l, (int) e,
+                                                         (int) m.host_res[(size_t) l * m.g->n_expert + e], order.size(), k, kend);
+                                        }
+                                        g_n_walk_miss.fetch_add(1, std::memory_order_relaxed);
+                                    }
                                     const uint8_t* bp = r0 ? m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e])
                                                            : (m.pp && m.pp->peer ? m.pp->peer->slot_ptr(l, e) : nullptr);   // over the cap: P2P
                                     if (bp == nullptr) { err = "prefill: an expert is neither resident, streamed nor on the peer"; return false; }
@@ -5005,8 +5064,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::snprintf(b, sizeof b, " %s %.0f (%.1f%%)", kPfNames[i], pt.ms[i], total > 0 ? 100.0 * pt.ms[i] / total : 0.0);
             line += b;
         }
-        std::fprintf(stderr, "strata prefill timing: %lld tokens, GPU timeline %.0f ms, wall %.0f ms, host staging %.0f ms:%s\n",
-                     (long long) n, total, ms_since(t_start), stats_.ms_experts_host, line.c_str());
+        std::fprintf(stderr, "strata prefill timing: %lld tokens, GPU timeline %.0f ms, wall %.0f ms, host staging %.0f ms:%s\n"
+                             "strata prefill timing: stream walk misses %lld, jobs %lld (materialized %lld, plain %lld) "
+                             "resident %lld, pinned %lld, the stager's copies %.0f ms for %.2f GiB (%.0f MB/s)\n",
+                     (long long) n, total, ms_since(t_start), stats_.ms_experts_host, line.c_str(),
+                     (long long) g_n_walk_miss.load(std::memory_order_relaxed),
+                     (long long) g_n_job.load(std::memory_order_relaxed),
+                     (long long) g_n_mat.load(std::memory_order_relaxed),
+                     (long long) g_n_plain.load(std::memory_order_relaxed),
+                     (long long) g_n_res.load(std::memory_order_relaxed),
+                     (long long) g_n_pin.load(std::memory_order_relaxed),
+                     (double) g_mat_us.load(std::memory_order_relaxed) / 1000.0,
+                     (double) g_mat_bytes.load(std::memory_order_relaxed) / 1073741824.0,
+                     g_mat_us.load(std::memory_order_relaxed) > 0
+                         ? (double) g_mat_bytes.load(std::memory_order_relaxed) / 1048576.0 /
+                               ((double) g_mat_us.load(std::memory_order_relaxed) / 1000.0)
+                         : 0.0);
         std::fprintf(stderr, "strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);

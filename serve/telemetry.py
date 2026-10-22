@@ -2,10 +2,14 @@
 
 A background thread samples once a second and keeps the last 60 readings of each series for the sparklines:
 - GPU: NVIDIA's own NVML library (nvml.dll / libnvidia-ml.so.1, installed with every driver) through ctypes, so no
-  pip package is needed: load, VRAM, temperature, power, PCIe link and throughput.  With the AMD backend (#301): the
-  amdgpu driver's Linux sysfs files - load, VRAM, temperature and power.  On macOS (Metal backend): IOKit's
-  IOAccelerator registry - load and VRAM; the temperature and power sensors need root (`powermetrics`), and an Apple
-  Silicon GPU sits on the die, so there is no PCIe link.
+  pip package is needed: load, VRAM, temperature (core and memory), power and its limit, the time the card has spent
+  held down at that limit, the SM and memory clocks, why they are held down (NVML's throttle reasons), BAR1, the
+  PCIe link, its throughput and its replay counter.  With the AMD backend (#301): the amdgpu driver's Linux sysfs
+  files - load, VRAM, temperature and power.  On macOS (Metal backend): IOKit's IOAccelerator registry - load and
+  VRAM; the temperature and power sensors need root (`powermetrics`), and an Apple Silicon GPU sits on the die, so
+  there is no PCIe link.
+- Host (Linux): pressure stall times, CPU steal, swap and major-fault rates, and what machine this actually is - the
+  readings a guest cannot get from inside itself about the host underneath it.
 - CPU, RAM, disk: `psutil` when it is installed (setup installs it); without it the CPU and RAM readings fall back to
   the OS (Windows GlobalMemoryStatusEx / GetSystemTimes, Linux /proc) and the disk rate is absent.
 Anything that cannot be read is None; nothing here can stop the server.
@@ -24,6 +28,28 @@ import time
 
 HISTORY = 60
 
+# NVML's clock-throttle reasons: why the card is not running at its maximum clocks right now.  A series of
+# "sw_power_cap" means the power limit is what holds it down (nvidia-smi -pl raises it); "hw_slowdown"/"hw_thermal"
+# mean the card is protecting itself, which no setting can undo.  The first nine are in CUDA 12.6's nvml.h; the
+# driver here (615.71) also reports the two past 0x100, which nvidia-smi decodes as "Board Limit" and "Reliability".
+THROTTLE_REASONS = ((0x1, "idle"), (0x2, "app_clocks"), (0x4, "sw_power_cap"), (0x8, "hw_slowdown"),
+                    (0x10, "sync_boost"), (0x20, "sw_thermal"), (0x40, "hw_thermal"), (0x80, "hw_power_brake"),
+                    (0x100, "display_clock"), (0x200, "board_limit"), (0x400, "reliability"))
+
+
+def throttle_names(bits):
+    """NVML's throttle bitmask as names; a bit this table does not know is kept as "0x..." so nothing is lost."""
+    if bits is None:
+        return None
+    names, known = [], 0
+    for b, n in THROTTLE_REASONS:
+        known |= b
+        if bits & b:
+            names.append(n)
+    if bits & ~known:
+        names.append(f"0x{bits & ~known:x}")
+    return names
+
 
 # ------------------------------------------------------------------------------------------------ NVML
 class _Nvml:
@@ -31,6 +57,12 @@ class _Nvml:
         _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
 
     class Mem(ctypes.Structure):
+        _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+    class Violation(ctypes.Structure):                 # nvmlViolationTime_t: ns held down by a performance policy
+        _fields_ = [("reference", ctypes.c_ulonglong), ("violation_ns", ctypes.c_ulonglong)]
+
+    class Bar1(ctypes.Structure):                      # nvmlBAR1Memory_t: the window the host maps GPU memory in
         _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
 
     def __init__(self, index=0):
@@ -65,6 +97,13 @@ class _Nvml:
 
     def _uint(self, fn, *args):
         v = ctypes.c_uint()
+        try:
+            return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
+        except (AttributeError, OSError):
+            return None
+
+    def _u64(self, fn, *args):
+        v = ctypes.c_ulonglong()
         try:
             return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
         except (AttributeError, OSError):
@@ -105,6 +144,45 @@ class _Nvml:
         tx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(0))
         out["pcie_rx_mb"] = rx / 1024.0 if rx is not None else None
         out["pcie_tx_mb"] = tx / 1024.0 if tx is not None else None
+        out["pcie_replay"] = self._uint("nvmlDeviceGetPcieReplayCounter")
+        out["clock_sm"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(1))         # NVML_CLOCK_SM
+        out["clock_mem"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(2))        # NVML_CLOCK_MEM
+        out["temp_mem"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(1))       # NVML_TEMPERATURE_MEMORY
+        out["throttle_bits"] = self._u64("nvmlDeviceGetCurrentClocksThrottleReasons")
+        out["throttle"] = throttle_names(out["throttle_bits"])
+        out["power_violation_ms"] = self.violation_ms()
+        b1 = self.Bar1()
+        try:
+            if self.lib.nvmlDeviceGetBAR1MemoryInfo(self.dev, ctypes.byref(b1)) == 0:
+                out["bar1_used"], out["bar1_total"] = b1.used, b1.total
+        except (AttributeError, OSError):
+            pass
+        return out
+
+    def violation_ms(self):
+        """Milliseconds this card has spent held below its clocks by the power policy since the driver loaded."""
+        v = self.Violation()
+        try:
+            if self.lib.nvmlDeviceGetViolationStatus(self.dev, ctypes.c_uint(0), ctypes.byref(v)) == 0:
+                return v.violation_ns / 1e6
+        except (AttributeError, OSError):
+            pass
+        return None
+
+    def static(self):
+        """What does not change: the clock ceilings and the power limit's range (minimum, default, maximum)."""
+        out = {"clock_sm_max": self._uint("nvmlDeviceGetMaxClockInfo", ctypes.c_uint(1)),
+               "clock_mem_max": self._uint("nvmlDeviceGetMaxClockInfo", ctypes.c_uint(2))}
+        lo, hi, df = (ctypes.c_uint() for _ in range(3))
+        try:
+            # the constraints' third slot reads 0 on this driver (615.71), so the default is asked for on its own
+            if self.lib.nvmlDeviceGetPowerManagementLimitConstraints(self.dev, ctypes.byref(lo), ctypes.byref(hi),
+                                                                     ctypes.byref(df)) == 0:
+                out["power_min"], out["power_max"] = lo.value / 1000.0, hi.value / 1000.0
+            if self.lib.nvmlDeviceGetPowerManagementDefaultLimit(self.dev, ctypes.byref(df)) == 0:
+                out["power_default"] = df.value / 1000.0
+        except (AttributeError, OSError):
+            pass
         return out
 
 
@@ -527,6 +605,76 @@ class _CpuRamFallback:
             return None, None
 
 
+# ------------------------------------------------------------------------------------------------ host (Linux)
+class _Linux:
+    """What the kernel knows and NVML does not: pressure stall times, CPU steal, swap and major-fault rates.
+
+    Inside a virtual machine these are the only readings that show the machine underneath - steal is the hypervisor
+    taking the CPU away, the io and memory stalls are the host's disks and its reclaim - and they are the first place
+    contention shows on bare metal too.  All of it is /proc, so anything absent is simply left out."""
+
+    PAGE_KB = 4
+
+    def __init__(self):
+        self.prev = None
+
+    @staticmethod
+    def _pressure(path):
+        out = {}
+        try:
+            for line in open(path, encoding="utf-8", errors="replace"):
+                f = line.split()
+                avg = next((x for x in f[1:] if x.startswith("avg10=")), None) if len(f) >= 2 else None
+                if avg:
+                    out[f[0]] = float(avg[6:])
+        except (OSError, ValueError):
+            pass
+        return out
+
+    @staticmethod
+    def _counters():
+        try:
+            f = [int(x) for x in open("/proc/stat", encoding="utf-8").readline().split()[1:]]
+            cpu = (sum(f), f[7])                       # the whole CPU line, and steal on its own
+        except (OSError, IndexError, ValueError):
+            cpu = None
+        vm = {}
+        try:
+            for line in open("/proc/vmstat", encoding="utf-8"):
+                k, _, v = line.partition(" ")
+                if k in ("pswpin", "pswpout", "pgmajfault"):
+                    vm[k] = int(v)
+        except (OSError, ValueError):
+            pass
+        return cpu, vm
+
+    def read(self):
+        now = time.time()
+        out = {}
+        for key, path in (("psi_cpu", "/proc/pressure/cpu"), ("psi_mem", "/proc/pressure/memory"),
+                          ("psi_io", "/proc/pressure/io")):
+            out.update({f"{key}_{k}": v for k, v in self._pressure(path).items()})
+        cpu, vm = self._counters()
+        prev, self.prev = self.prev, (now, cpu, vm)
+        if prev:
+            dt = now - prev[0]
+            if dt > 0 and cpu and prev[1] and cpu[0] > prev[1][0]:
+                out["steal"] = round(100.0 * (cpu[1] - prev[1][1]) / (cpu[0] - prev[1][0]), 2)
+            if dt > 0 and prev[2]:
+                out["swap_in_mb"] = round((vm.get("pswpin", 0) - prev[2].get("pswpin", 0)) * self.PAGE_KB / 1024 / dt, 2)
+                out["swap_out_mb"] = round((vm.get("pswpout", 0) - prev[2].get("pswpout", 0)) * self.PAGE_KB / 1024 / dt, 2)
+                out["majflt"] = round((vm.get("pgmajfault", 0) - prev[2].get("pgmajfault", 0)) / dt, 1)
+        try:
+            info = dict(line.split(":", 1) for line in open("/proc/meminfo", encoding="utf-8"))
+            total = int(info["SwapTotal"].split()[0]) * 1024
+            if total:
+                out["swap_used"] = total - int(info["SwapFree"].split()[0]) * 1024
+                out["swap_total"] = total
+        except (OSError, KeyError, ValueError):
+            pass
+        return out
+
+
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
@@ -579,9 +727,28 @@ class Telemetry:
             "numa_nodes": _cpu_topology()[1],
             "psutil": self.ps is not None,
         }
+        self.linux = _Linux() if sys.platform.startswith("linux") else None
+        self.static.update(self._host_static())
+        if self.gpu.ok():
+            # the card's own ceilings (the clock maximums, the power limit's range): they do not change, so they are
+            # read once.  Only NVML has them.
+            gpu_static = getattr(self.gpu, "static", None)
+            if gpu_static is not None:
+                self.static.update({f"gpu_{k}": v for k, v in gpu_static().items()})
         self._disk_prev = None
         self._stop = threading.Event()
         threading.Thread(target=self._loop, daemon=True).start()
+
+    @staticmethod
+    def _host_static():
+        """The kernel, and what this machine actually is: in a virtual machine the host decides the real clocks."""
+        out = {"kernel": platform.release(), "machine": platform.machine()}
+        for key, path in (("vm", "/sys/class/dmi/id/product_name"), ("vm_vendor", "/sys/class/dmi/id/sys_vendor")):
+            try:
+                out[key] = open(path, encoding="utf-8", errors="replace").read().strip() or None
+            except OSError:
+                pass
+        return out
 
     def _disk(self):
         if not self.ps:
@@ -615,7 +782,8 @@ class Telemetry:
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
                 s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),
-                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power")}
+                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
+                              "clock_sm": r.get("clock_sm"), "throttle": r.get("throttle")}
                              for (i, r), (_, reader) in zip(reads, self.gpus)]
             s.update({f"gpu_{k}": v for k, v in g.items()})
         if self.ps:
@@ -629,6 +797,11 @@ class Telemetry:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
+        if self.linux:
+            try:
+                s.update(self.linux.read())
+            except Exception:  # noqa: BLE001 - telemetry must never take the server down
+                pass
         if self.extra:
             try:
                 s.update(self.extra())
@@ -645,8 +818,11 @@ class Telemetry:
             s = self.sample()
             with self.lock:
                 self.now = s
-                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_temp_mem", "gpu_power", "gpu_clock_sm",
+                          "gpu_clock_mem", "gpu_power_violation_ms", "gpu_bar1_used", "gpu_pcie_rx_mb",
+                          "gpu_pcie_tx_mb", "cpu", "ram_used", "swap_used", "steal", "psi_cpu_some", "psi_mem_some",
+                          "psi_io_some", "disk_read_mb", "tok_s", "tok_s_mean", "prefill_tok_s_mean", "expert_hit",
+                          "draft_accept"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             self._stop.wait(1.0)
