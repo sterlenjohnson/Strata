@@ -132,6 +132,71 @@ the engine's own default: 11 workers (every physical core but the host's)
 --pool-workers  5: no warning (at or below the plan)
 ```
 
+## 1c. Engine 0.1.47 on this card: it runs, and the device hit path engages (2026-10-21)
+
+The fork now runs upstream engine 0.1.47's tree (`v0.2.2`) with its own survivors re-made
+on top; the carry-over table says what that was. The first run on the card:
+
+```
+0.1.47 engine ready after 34s
+/v1/models -> {"id": "qwen3.8-flash-next-iq3_xxs", "status": {"value": "loaded"}, "n_ctx": 262144}
+a real request -> "OK"   (34 tokens generated, 23 of 24 drafts accepted)
+strata serve: prompt 59 tokens = 0 reused + 59 read in 1661 ms (35.5 tok/s),
+               34 generated in 1044 ms (32.6 tok/s), drafts accepted 23 of 24
+```
+
+**The device hit path ENGAGES on 0.1.47. On 0.1.27 it did not.** The fork's own
+instrumentation - `ExpertDispatch::hit_launched` and the report beside it, which §7's P4 quotes
+as *"R4 overlap 0 of 0 layers"* and *"the hit path never ran on the device"* - now reads:
+
+```
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: token graph hit path: 5587 resident experts, decided on the device
+```
+
+**5 587 resident experts, decided on the device.** So P4's premise - that the hit path exists
+but is not wired into the decode - describes the 0.1.27 tree, and 0.1.47 is not that tree.
+Two candidates for the change, and they are different questions: the per-layer admission fix
+(upstream's six-line `open_sized` loop, which makes the resident set *addressable* - §2's
+rejection of `--expert-cache-per-layer` was that fill writing to the wrong device offset), and
+the hit work's own scheduling (upstream's R4.2d: *"Without it, 17 of 10,562 layers had the
+hit work done when the pool returned; with it, 9,190"*). Which one it was, the P4 ticket has
+to establish, because the answer decides whether the per-layer policy still needs measuring
+separately.
+
+**And there is an upstream arm for the pool/GPU overlap that this plan closed as done:**
+
+```
+strata serve: adaptive overlap: off (STRATA_ADAPT_OVERLAP=1 turns it on)
+```
+
+§7's *"P4 (old) - make the GPU half overlap the pool"* was closed as *"CLOSED: it already
+overlaps"*. Upstream ships it as a switch, off by default. It is an arm now.
+
+**Upstream's zero-copy file tier is on and working by default:**
+
+```
+strata generate: file tier (Linux defaults, the GGUF read in place): page-cached experts
+computed from the mapping (STRATA_COLD_OVERLAP=4), io prefetch with whole-blob preads on 8
+I/O threads, the decode's read-ahead only while the page cache has room for it and it pays
+(STRATA_IO_PF_GATE=1); off: STRATA_COLD_OVERLAP=0, STRATA_IO_PREFETCH=0, STRATA_IO_PF_GATE=0
+```
+
+The first request's decode expert-cache hit rate was **61.1 %**, on a cold cache.
+
+The pool ran as configured - **5 expert-pool workers + the host thread**, on logical
+processors 1-5 with the host on 0 - the explicit `--pool-workers 5` of §1b.
+
+**One correction to the carry-over table, measured:** the pack is **v3, not v4**, for this
+model. Upstream's packer writes the per-role `gate,up,down` column only when a shard
+boundary falls inside a layer, and in Swift every layer's three tensors are in one shard - so
+the file stays v3, and the re-packed `native_experts.txt`, `index.txt` and `dense.bin` are
+**byte-identical** to the production's. Upstream's loader **does** read the fork's v3 file
+(`expert_layout_load` loads both packs from the built 0.1.47 library), so the predicted
+refusal does not happen: a v3 file with one name per layer is read as that name for all
+three roles. The re-pack was done anyway, into its own directory, with upstream's packer, but
+it was never the problem.
+
 ## 2. What the measurements ruled out (P0, all negative results kept here)
 
 | arm | decode tok/s | verdict |
