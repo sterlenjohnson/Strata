@@ -594,6 +594,35 @@ That is the plan's P4, delivered by the upgrade rather than by new engine work.
 The production is **0.1.27** and stays so until the upgrade is promoted; the 0.1.47 tree,
 build, pack, configuration and launcher are at `/mnt/AI/Strata-0147`.
 
+## 4e. The bounded resident tier, measured: it buys the disk, not the speed (2026-10-21)
+
+Upstream has the tier - `--resident-budget-gib N`, *"the N GiB of experts the GPU cache does not
+hold that the expert profile ranks hottest are copied into RAM, the rest are read from the
+files in place"* - so this was a measurement, not a build.  Swept at 4, 8 and 16 GiB against
+the production arm with the tier off, on the promoted engine at chunk 16384, one knob per arm,
+a fresh engine per arm, a discarded warm-up rep and three measured reps with distinct prompt
+seeds, medians:
+
+| arm | prefill tok/s | decode tok/s | hit % | **agent s** | **ssd GB** | minflt/tok |
+|---|---:|---:|---:|---:|---:|---:|
+| **tier off (production)** | 874.1 | 33.4 | 82.1 | **47.3** | 6.53 | 186 |
+| tier 4 GiB | 831.6 | 29.1 | 79.6 | 46.2 | 6.08 | 274 |
+| tier 8 GiB | 890.7 | 33.4 | 83.4 | 47.3 | **2.90** | 179 |
+| tier 16 GiB | 857.6 | 29.4 | 83.4 | **52.8** | **2.45** | 145 |
+
+**The tier buys the disk and not the speed.**  8 GiB **halves** the disk traffic (6.53 ->
+2.90 GB over the run) and the agent work is *identical* to no tier at all; 16 GiB cuts it to a
+third and is **11.6 % slower**.  That is §4b's arithmetic, confirmed: the tier's 16 GiB comes
+out of the page cache's 42.9 GB, so the prompt path's 38.8 GB working set stops fitting and
+the prefill re-reads.  The 4 GiB arm's 2.3 % is inside the run-to-run spread, and its disk
+traffic barely moved while its page faults went **up**.
+
+**The disk is not the constraint here**, which §4b's profile says in another way: the copy
+wait is **1.2 %** of the prefill.  There is nothing for the tier to buy, and the same fact is
+what closes P5 (§7).
+
+The production runs with the tier **off**, and the sweep restored it that way.
+
 ## 5. Depth sweep, round 2 (after the materialization fix)
 
 One growing session, production config (`--prefill 4096`, streamed walk, `--kv int8 --kv-resident 32768
@@ -657,22 +686,43 @@ Known blemish: rows up to `ctx8k` recorded child minor faults (always 0) instead
 
 ## 7. Plan, ranked by gain per unit of risk
 
+**Re-scored 2026-10-21, after the upgrade (§1c, §1d, §4c, §4d, §4e).**  The engine is 0.1.47
+and the chunk is 16 384; the two changes that were not in the original plan - the upgrade and
+the chunk - are the two biggest wins, and they came from *measuring this box* rather than from
+the plan's own ranking.
+
+| item | then | now | evidence |
+|---|---|---|---|
+| the upgrade to 0.1.47 | not planned | **DONE** - +12 % prefill, +12 % decode | §4d |
+| the chunk | 1024, then 8192 | **DONE** - 16 384 is the peak, 17.5 % of the agent work | §4c |
+| P0 - the sweep | done | done | §2 |
+| P1 - fault storm | cancelled | cancelled - premise measured false | §2 |
+| P2 - the >= 2 048 prompt path | to do | **DONE** - the materialization fix | §4b |
+| P3 - bounded resident tier | +20-40 %, 2-3 days | **upstream's, and MEASURED: no speed.** It halves the disk traffic and leaves the agent work identical; 16 GiB is 11.6 % slower | §4e |
+| P4 - the device hit path on the decode | the big one | **DELIVERED by the upgrade** - the resident experts are computed on the device, and upstream's zero-copy path is worth 46 % of the decode | §4d, §1c |
+| P4 (old) - the pool/GPU overlap | closed | closed - upstream ships it as `STRATA_ADAPT_OVERLAP`, and it is a wash here | §4d |
+| P5 - the cross-layer router lookahead | +21 %, a week | **re-scoped to a measurement** - it accelerates the read wait, and the read wait is 1.2 % of the prefill | §4b, §4e |
+| P6 - fewer bytes per CPU expert | the biggest ceiling | **the top lever, and its cheap half is a flag** - `STRATA_PF_FUSED=1` attacks the prefill's 54.8 % dequant term from the device | §4b, and the P6 ticket |
+
+**What limits it now.**  The decode is **not** pool-bound any more: the pool's busy cores are
+1, the card is at 68-72 % and 86-102 W, and 85 % of the routed experts are computed on the
+device.  What is left is the **prefill's host work** - dequant 54.8 % + gather 30.6 % of §4b,
+both proportional to the bytes the host moves - and the **misses' bytes** in the decode.  So
+the two open levers are P6's two halves, and P5's measurement decides whether P5 is one of them.
+
 ### P0 — done (see §2)
 The sweep is closed out: `--adapt-every 32 --pool-workers 5` is the winner, and the "swap less / cache more" family of knobs does not pay.
 
 ### P1 — ~~fault storm~~ (cancelled: premise measured false)
 `madvise(MADV_POPULATE_READ)` cannot buy 10–15 % when the counter it targets reads 0/token and the pool is already at its kernel ceiling.
 
-### P2 — fix the ≥2048 prompt path (P0-critical, ~half a day)
-Correctness first, then 4–5× prefill. Diagnostics in §4; the fallback is to keep `--prefill 1024` and document it.
+### P2 — fix the ≥2048 prompt path (P0-critical, ~half a day) — **DONE**
+Correctness first, then 4–5× prefill. Diagnostics in §4; the fallback is to keep `--prefill 1024` and document it.  **Landed:** the `materialize` / `stable_blob` seam (§4b), the streamed walk is correct again, and the chunk is 16 384.
 
-### P3 — bounded resident RAM tier (`--resident-cpu-experts-mib N`, ~250 lines, 2–3 days)
-Today `--resident-cpu-experts` tries to pin the *whole* complement (≈19 800 experts ≈ 31 GiB) and fails late. Instead: fill in profile order up to a MiB budget, skipping GPU-resident pairs, `MADV_HUGEPAGE` on the arena, optional `mlock`.
-Budget math: 8 GiB ≈ 5300 experts ≈ 22 % of the expert set; the CPU side touches ~280 experts/token, so a profile-ranked tier should absorb the majority of them — no faults, no page-cache competition, no disk. This is the change that restores the "arena" behaviour that made IQ2_XS fast.
-Expected +20–40 %. Cost: RAM (15 → 23 GiB anon). **Needs your go-ahead because it spends guest RAM.**
+### P3 — bounded resident RAM tier — **UPSTREAM'S, AND MEASURED: NO SPEED** (§4e)
+Upstream has it (`--resident-budget-gib N`), so it was a measurement rather than 2–3 days of work.  It halves the disk traffic at 8 GiB and leaves the agent work identical, and at 16 GiB it is 11.6 % slower.  **The production runs with the tier off.**
 
-### P4 — give the device the resident experts on the DECODE path (the real remaining decode win)
-
+### P4 — give the device the resident experts on the DECODE path — **DELIVERED BY THE UPGRADE** (§4d)
 **The `R4 overlap 0 of 0` lead was a DEAD METRIC, and the real finding is bigger than it looked.**  The metric
 never had data (the counter is only read when the hit path's probe event exists ✓); with the counter fixed it says
 plainly: *"the hit path never ran on the device"*.  The one-shot's own numbers:
@@ -703,18 +753,43 @@ or quality ✓ - the pool is at the AVX-2 kernel ceiling (12.4 GB/s ✓, and thi
 ### P4 (old) — make the GPU half overlap the pool (CLOSED: it already overlaps)
 Either a pinned staging ring so `pcie experts` can actually engage (71/256 of misses, 13 GB/s probed), or restructure the round so the pool works while the device runs attention. This is where the idle 288 GB/s and the idle 125 W live.
 
-### P5 — cross-layer router lookahead (~1 week, research-grade)
+### P5 — cross-layer router lookahead (~1 week, research-grade) — **RE-SCOPED TO A MEASUREMENT**
 Run layer N+1's router on layer N's hidden state and start the reads early. Published gains: +21 % on the same 4060 Ti when the drive is not saturated, throughput-neutral when it is. Only after P3/P4, and it interacts with the 6-token verify window.
 
-### P6 — fewer bytes per CPU expert (biggest ceiling, highest cost)
+**Re-scoped (2026-10-21): the lookahead accelerates the read wait, and the read wait is
+1.2 % of the prefill** (§4b's phase table) - the copies are already fully hidden behind the
+host's dequant and gather.  And the chunk lever has since taken the bytes per token down
+again (16 384 amortises the dequant over sixteen times the tokens).  So the ticket is now the
+**measurement** of the copy wait on the promoted engine at chunk 16 384, which either closes
+P5 with a number or justifies the week.  The published +21 % is either reproduced at this
+configuration or recorded as not reproduced.
+
+### P6 — fewer bytes per CPU expert (biggest ceiling, highest cost) — **THE TOP LEVER NOW, AND ITS CHEAP HALF IS A FLAG**
 A second, smaller replica of the expert set for the CPU side only (e.g. IQ2-class rows), served by the same slice machinery, with a quality audit. −20 % bytes for −quality on exactly the experts that are already cold. Not before P0–P4.
+
+**Re-scoped (2026-10-21):** P0-P4 are done, and the numbers say where the remaining work
+is.  The prefill is **85 % host work** (§4b: dequant 54.8 % + gather 30.6 %, both
+proportional to the bytes), and the decode's misses are the CPU's remaining quarter.  So:
+
+- **First, `STRATA_PF_FUSED=1`** - upstream's fused int8 prompt experts
+  (`src/prefill/moe_fused_iq.cu`), which take the prompt's expert matmul onto the device so
+  the host does not dequantize to FP16 at all.  The production pack's formats are **all**
+  covered (gate/up IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S; down IQ4_NL, Q2_0).  It is
+  opt-in on CUDA and upstream's own prior is negative - on an RTX 5070 (48 SMs) with the
+  experts partly in RAM, *"4.7 % slower on 20K prompts (0/6 pairs)"* - but that card has
+  twice this one's SMs and not this box's 85 % host prefill.  **One environment variable,
+  one arm, the same three reps.**
+- **Then, and only then, the CPU-side replica** - the part that is a project, and that is
+  worth doing only if the fused path does not already take the dequant off the host.
 
 ## 8. Measurement protocol (non-negotiable, so numbers stay comparable)
 
 - Report decode tok/s from the engine's own `strata serve: prompt` line, never from client wall clock; TTFT and wall come from the CSV row.
 - One knob per arm, server restarted from `strata-iq3_xxs.json`, three reps, median.
+- **Discard a warm-up rep** (§4c): the first rep after an engine restart is colder than the second, and the spread inside an arm is larger than the difference between some arms.
+- **The box has to be quiet** (§4c): `cpu_busy_cores` is the discriminator, not the load average - the engine's own five pool workers are runnable in every arm, so load1 sits at 6-9 either way, while `cpu_busy_cores` is 1 on a quiet box and 12 next to a build.
 - Never compare a cold-disk run with a warm one; never compare a 4 K-ctx number with the 262 K production config.
-- Scoreboard to beat: **32.3 tok/s decode / 107 tok/s prefill at chunk 1024**, honest ceiling references **IQ2_XS 37.3 tok/s decode** and **2441 tok/s prefill** (Qwen3.6-35B arena run, 3803 tokens).
+- **Scoreboard to beat: 35.6 tok/s decode / 936.8 tok/s prefill at chunk 16384 on 0.1.47** (the production's own measurement: 33.3 / 875.7), honest ceiling references **IQ2_XS 37.3 tok/s decode** and **2441 tok/s prefill** (Qwen3.6-35B arena run, 3803 tokens).
 - Score agent work, not decode alone: `seconds(P prompt + G output) = P/prefill + G/decode`. At 30 K + 500 that is 95 % prefill today. **Never buy decode by giving prefill away.**
 
 ## 9. Guardrails
