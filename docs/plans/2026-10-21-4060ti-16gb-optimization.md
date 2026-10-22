@@ -405,7 +405,8 @@ exactly on every row - a table that shows only the rate and the TTFT looks self-
 
 `ts, label, prompt_tok, reused_tok, read_tok, prefill_tok_s, ttft_ms, gen_tok, decode_tok_s, wall_s, drafts, cache_slots, cache_gib, hit_pct, kv_vram_pct, gpu_util_pct, gpu_power_w, gpu_mem_mib, gpu_clock_mhz, pcie_gen, pcie_width, cpu_busy_pct, cpu_busy_cores, load1, ram_used_g, ram_avail_g, swap_used_g, ssd_read_mbs, ssd_busy_pct, minflt_per_tok, kv, kv_resident, max_ctx, workers, adapt_every, spec, prefill_chunk, notes`
 
-Harness: `/tmp/opencode/measure.py` (`--label`, `--tokens`, `--max-new`, `--notes`) and `/tmp/opencode/sweep_ctx.py` for the depth curve. Every row is self-describing: the engine flags come from `/proc/<pid>/cmdline`, so a row cannot be mislabelled.
+Harness: `tools/measure.py` (`--label`, `--tokens`, `--max-new`, `--seed`, `--notes`), `tools/sweep_ctx.py` for the depth curve and `tools/reps.py` for the repetitions. Every row is self-describing: the engine flags come from `/proc/<pid>/cmdline`, so a row cannot be mislabelled. The harness draws the prompt from the running installation's docs (`/mnt/AI/Strata/docs/**/*.md`), reads the rates from its log (`/mnt/AI/Strata/strata-iq3_xxs.log`) and talks to the engine on port 8090.
+One seed per rep: `--seed` changes the corpus order, because with one seed the engine's prefix cache serves the second and third rep out of the first. A three-rep baseline at 30 408 prompt tokens came back as 695.6 tok/s prefill on the first rep and 30 403 of 30 408 tokens *reused* on the next two - a 235 ms TTFT and a 62.8 tok/s "prefill rate" that was really a cache hit. `tools/reps.py` takes the reps (three, median of the decode rate) with a distinct seed each, and drops a rep whose prefix came back reused.
 Known blemish: rows up to `ctx8k` recorded child minor faults (always 0) instead of the process's own counter; fixed in the harness afterwards.
 
 ## 7. Plan, ranked by gain per unit of risk
