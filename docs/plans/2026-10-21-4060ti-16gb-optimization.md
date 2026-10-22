@@ -70,16 +70,23 @@ own `strata serve: prompt` line; the 2026-09-29 speed matrix for the arena era).
 
 ## 1. Production config as it stands (warm server, port 8090)
 
+**Engine 0.1.47, chunk 16384** (§1c has the engine, §1d the promotion, §4c the chunk, §4d the
+measurement). The rows below that predate the upgrade are marked, because the ones that
+changed are the interesting ones.
+
 | metric | value |
 |---|---|
-| decode, 300–500 token generations | **28.3 → 32.3 tok/s** warm (adapt 4 → adapt 32); 29–39.7 tanked after a long prefill, §5 |
-| prefill, chunk 1024 | **107 tok/s at 10 K → 80.8 tok/s at 262 K** — the agent-work bottleneck |
-| decode expert-cache hit rate | 66–69 % |
+| **engine** | **0.1.47** (was 0.1.27) — §1c, §1d |
+| **chunk** | **16384** (was 1024, then 8192) — §4c, the measured peak |
+| **decode, 300–500 token generations** | **33.3 tok/s** on the promoted production; **35.6 tok/s** in the clean measurement arm (§4d). On 0.1.27 at chunk 1024 it was 28.3 → 32.3 |
+| **prefill** | **875.7 tok/s** on the promoted production, **936.8** in the clean arm, at a 30 K prompt. On 0.1.27 at chunk 1024 it was 107 tok/s at 10 K → 80.8 at 262 K |
+| decode expert-cache hit rate | **85.4 %** on 0.1.47 (was 66–69 % on 0.1.27 at chunk 1024) |
 | VRAM expert slots | 5705 (9.24 GiB), **415 MiB free** with everything loaded |
+| **where the resident experts are computed** | **on the device** — *"5 705 resident experts, decided on the device"* (§1c). On 0.1.27 the same instrumentation read *"the hit path never ran on the device"* |
+| **CPU during decode** | **1 core above 50 %** — the pool is no longer the ceiling. With upstream's zero-copy path off it is **6**, and the decode falls from 35.6 to 19.3 tok/s (§4d) |
+| **GPU** | **68–72 % util, 86–102 W of 165 W** (was 27–28 % and 40–48 W) — the card is doing the expert work now, and it is not waiting |
 | prompt-path borrow | 526 slots (0.85 GiB) at chunk 1024 — was 2453 slots (3.94 GiB) at `auto` |
 | context | **262144 cells served (261996 prompt + 16 out measured)**, 32768 per QSA layer in VRAM, **K/V in 3.09 GiB of pinned RAM**, 12 QSA layers |
-| GPU | **27–28 % util, 40–48 W of 165 W** in prefill *and* decode — the card is idle, waiting on host copies |
-| CPU during decode | 1 core above 50 %, load 1 ≈ 20.7, workers at their kernel ceiling (see §3) |
 | NVMe during warm decode | 3–20 MB/s, 4–23 % busy — disk is not in the steady-state loop |
 | minor faults | **0/token** with the mapped slices (`--mmap-experts` + slice views) |
 | long-term references | IQ2_XS (arena mode) **37.3 tok/s** decode; IQ3_S **10–12 tok/s** |
