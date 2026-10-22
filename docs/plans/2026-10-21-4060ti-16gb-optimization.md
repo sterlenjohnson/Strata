@@ -21,7 +21,7 @@ Every number below comes from the engine's own `strata serve: prompt` line or fr
 | agent work, 30 K prompt + 500 out | 306 s | **~45 s** |
 | GPU during the prefill | 27 % util, 40 W (starved) | **69 % util, 99 W** |
 | decode after a 30 K prefill | 28-34 tok/s | 30.6 tok/s (72 % hit) |
-| chunk | 1024 | **8192** (`--prefill 8192`) |
+| chunk | 1024 | **16384** (`--prefill 16384`) — the sweep's peak; see §4c |
 | stager threads (the disk's queue) | 3, faulting the mapping | **4, pread** |
 | correctness at chunk >= 2048 | `'!!!!'` (weights wrong) | **needle recalled** |
 
@@ -395,6 +395,43 @@ Two consequences:
    ever started here, it will compile objects with the current header and leave the rest with an older one - the
    same vtable split, half the tree - so after any `ninja` attempt, recompile every `.cpp` object it touched
    (mtime > the last good build) before relinking.
+
+## 4c. The chunk, measured properly: 16384 is the peak (2026-10-21)
+
+The chunk is the prefill's own amortization lever - the dequant is paid once per chunk, so a
+bigger chunk amortises it over more tokens - and the plan's sections disagreed about what
+production runs (§0 said 8192, §4b's table was the staged arm at 4096).  Measured on the
+live production arm, one knob per arm, a fresh engine per arm, the engine's own timing line,
+three reps with distinct prompt seeds and medians, scored the plan's way
+(`seconds(P prompt + G output) = P/prefill + G/decode` at 30 K + 500):
+
+| chunk | prefill tok/s | decode tok/s | hit % | **agent s** |
+|---|---|---|---:|---:|
+| 4 096 | 411.9 | 28.5 | 71.7 | 91.4 |
+| 8 192 (was production) | 671.3 | 28.8 | 75.0 | 60.4 |
+| **16 384** | **926.1** | **29.5** | 77.1 | **49.8** |
+| 32 768 | 813.5 | 21.0 | 74.6 | 61.2 |
+
+**16384 wins on prefill AND on decode, so there is no trade, and 32768 is worse on every
+axis** - the lever is exhausted at 16384, not "bigger is better".  Against the arm that was
+production that is **17.5 % off the agent-work score**, with no quality change and no RAM
+spent.
+
+Two things the measurement has to be honest about:
+
+- **A warm-up rep has to be discarded.**  The first rep after an engine restart is colder
+  than the second - the shards are 70.75 GiB against ~42 GB of free RAM - and the spread
+  inside an arm is larger than the difference between some arms.  A first pass with two reps
+  and no warm-up put 16384 at 890.6 tok/s; the second pass, with a discarded warm-up and
+  three measured reps, put it at 926.1.
+- **The box has to be quiet.**  A concurrent build steals the CPU the expert pool runs on,
+  and the pool is the decode's ceiling.  One verification run taken next to a build measured
+  695.7 tok/s prefill with `cpu_busy_cores` 12 against the sweep's 1, and the load average
+  was 9.25.  The rows are kept in the CSV as they were measured, and the `cpu_busy_cores`
+  column says so.
+
+Production now runs `--prefill 16384`.  The 0.1.47 comparison is to be run at this chunk on
+**both** arms, so the engine version is the only thing that differs.
 
 ## 5. Depth sweep, round 2 (after the materialization fix)
 
