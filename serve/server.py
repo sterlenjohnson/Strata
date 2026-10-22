@@ -5404,10 +5404,15 @@ class Service:
             self.totals["tool_calls_from_reasoning"] = self.totals.get("tool_calls_from_reasoning", 0) + parser.rescued
             print(f"[strata] tool calls inside the thinking: {parser.rescued} read as calls, {parser.refused} kept as "
                   f"reasoning (quoted, or the turn did not end on a stop)", flush=True)
-        if parser.unread:
+        if parser.unread or parser.unread_text:
+            declared = [t.get("name") for t in (tools or []) if isinstance(t, dict)]
             print(f"[strata] {parser.unread} <tool_call> block(s) in the answer did not read as a call of a declared "
-                  "tool and went back as text (a name the request did not declare, or a form the template does "
-                  "not use)", flush=True)
+                  f"tool and went back as text (a name the request did not declare, or a form the template does "
+                  f"not use).  The request declared {len(declared)} tool(s): {declared}", flush=True)
+            if parser.unread_text:
+                # #3441: the bytes the model wrote.  Without them the failure is a guessing game: the
+                # client gets no call, and the operator cannot tell a drifted form from an undeclared name.
+                print(f"[strata] the block as written: {parser.unread_text!r}", flush=True)
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string after all
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),

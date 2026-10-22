@@ -906,6 +906,10 @@ class OutputParser:
         self.declared_only = declared_only
         self._alias = {k.replace(".", "__", 1) for k in self.schemas if isinstance(k, str) and "." in k}
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
+        # #3441: the raw text of the last such block, so the server can log the bytes.  A block that came
+        # back as text is invisible otherwise: the client gets no call and the operator gets no idea what
+        # the model actually wrote.
+        self.unread_text = ""
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
@@ -1414,6 +1418,9 @@ class OutputParser:
                 if (after.startswith("<") and kind is None and not FUNC_START.startswith(after)
                         and not after.startswith(FUNC_START)):
                     self.unread += 1
+                if after.startswith(FUNC_START):
+                    # #3441: the bytes the model wrote, for the server to log.
+                    self.unread_text = (self.buf[:i] + self.buf[i + len(CALL_START):i + len(CALL_START) + 400])[:800]
                 if kind in ("param", "json"):
                     if i and self.buf[:i].strip():
                         out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
@@ -1553,6 +1560,8 @@ class OutputParser:
             elif self.state == "rcall" and self._opened_like_a_call(self.buf):
                 # #3441: the same, for a call inside the reasoning that never closed.
                 self.unread += 1
+            if self.state == "rcall" and FUNC_START in text:
+                self.unread_text = text[:800]
             out.append(Event(kind, text))
             self.buf = ""
         return out
