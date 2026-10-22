@@ -247,6 +247,51 @@ verification rows read prefill 721.7-827.8 and decode 24.4-31.9, against the cle
 kept as they were measured, with the `ssd_read_mbs` column showing the cold disk (204-269
 MB/s against the warm arm's ~100-130). With the warm-up, the same engine reads 875.7 / 33.3.
 
+## 1e. The tool-call shape that stopped the agent (2026-10-22)
+
+A tool call the model wrote in this shape stopped the agent on this card:
+
+```
+<tool_call>
+<function=tools.playwright.browser_snapshot>
+<parameter=depth>
+8
+</parameter>
+</tool_call>
+```
+
+It is the template's own form with **one terminator wrong**: the template closes a call with
+`</function>` and the wrapper with `</tool_call>`, and the model wrote the wrapper's tag where
+the function's belongs.  The parameters are complete, so the call is a call.
+
+**What the client got:** `finish_reason: "stop"`, **no `tool_calls`**, and the block back as
+`reasoning_content`.  An agent that dispatches on `tool_calls` had nothing to dispatch and the
+turn ended - which is the "stops".
+
+**Why it was hard to find:** the failure was silent.  The engine's window line says *"N
+`<tool_call>` block(s) in the answer did not read as a call of a declared tool and went back as
+text"*, but its counter only watched the block's **opener** - and this block's opener was
+perfectly fine.  Only the terminator was wrong, so nothing was counted and nothing was said.
+
+**The cause:** `param_end` accepts only `<parameter=` or `</function>` as the follower of a
+parameter's `</parameter>`, so the structural walk never finished.
+
+**The fix** (in the engine): `param_end` and `call_end` take a `wrapper` option - the call's own
+`</tool_call>` also ends a parameter's value - passed from `self.recover`, so it is part of the
+**existing opt-in recovery** and the conservative rule that keeps a value containing
+`</parameter>` or `</tool_call>` whole is unchanged by default.  A block that opened like a call
+and did not become one is now counted, in every path it can be dropped in, so the window says so.
+
+**The switch is on here.**  The production configuration had no `tool_call_recovery`, so the
+engine was not recovering *any* of the drifted forms - including the four upstream already
+handles (the `<parameter=NAME>` opener, JSON inside the wrapper, a bare `<function=`, a second
+call in the same wrapper).  Upstream measured that on 1 462 agent turns (Qwen3.8 under Claude
+Code): **98.3 % read as intended with the switch, 92.9 % without.**  That gap is where this
+shape came from.
+
+This is not a performance item, and it is here because it changes the workload: an agent that
+stops is a workload that never finishes, and no amount of tokens per second buys a reply.
+
 ## 2. What the measurements ruled out (P0, all negative results kept here)
 
 | arm | decode tok/s | verdict |
