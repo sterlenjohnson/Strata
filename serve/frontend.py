@@ -1073,6 +1073,19 @@ class OutputParser:
             return None
         return after[0] not in "\r\n"
 
+    def _opened_like_a_call(self, body: str) -> bool:
+        """#3441: does `body` open like a call of a tool the request declared - `<function=NAME>` with a
+        declared name?  A block that did and was not read as a call is counted, so the server's window
+        says so instead of the client quietly getting nothing.  The body may still carry the wrapper's
+        opening tag, so it is taken off first."""
+        opener = body.lstrip()
+        if opener.startswith(CALL_START):
+            opener = opener[len(CALL_START):].lstrip()
+        if not opener.startswith(FUNC_START):
+            return False
+        gt = opener.find(">")
+        return gt > 0 and opener[len(FUNC_START):gt].strip() in self.schemas
+
     def _release(self, deliver: bool) -> list[Event]:
         """Settle the calls waiting in self.pending: events for real calls, or all of it back as reasoning text."""
         out = []
@@ -1083,6 +1096,12 @@ class OutputParser:
             elif call is None or not deliver:
                 if call is not None:
                     self.refused += 1
+                else:
+                    # #3441: a block that opened like a call and did not become one - its terminator was not
+                    # the one the template uses, or its name was not a declared tool.  It goes back as
+                    # reasoning text, so count it here: the opener's counter never saw it, and a client
+                    # that gets no call is exactly the case an operator cannot debug unaided.
+                    self.unread += 1
                 if raw:
                     out.append(Event("reasoning", self._track(raw)))
         self.pending = []
@@ -1262,6 +1281,11 @@ class OutputParser:
                     self.buf = body[think:]
                     self.state = "reasoning"
                 elif len(body) > RCALL_MAX:          # a tag in the prose that never closes: stop holding the thinking back
+                    # #3441: if it opened like a call (a declared tool's name), it is a call that never
+                    # closed - its terminator was not the one the template uses.  It goes back as reasoning
+                    # text, and the opener's counter never saw it, so count it here.
+                    if self._opened_like_a_call(body):
+                        self.unread += 1
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf)))
                     self.buf = ""
@@ -1507,6 +1531,11 @@ class OutputParser:
             out += self._scan()                 # the output ended inside a call that was already announced
             if self.ss == "done":               # only its </tool_call> is missing: the call itself is whole
                 out.append(Event("tool_call", call=self.scall))
+            else:
+                # #3441: the call was announced but never finished - its terminator was not the one the
+                # template uses.  The buffer is dropped here, so the client gets neither a call nor the
+                # text; count it, or the failure is silent.
+                self.unread += 1
             self.buf = ""
             self._reset_scan()
             return out
@@ -1520,6 +1549,9 @@ class OutputParser:
                 # #3441: a block that opened like a call and came back as text.  The opener was fine, so the
                 # counter at the opener did not see it - but the client got no call either, and silence is the
                 # one thing an operator cannot debug.
+                self.unread += 1
+            elif self.state == "rcall" and self._opened_like_a_call(self.buf):
+                # #3441: the same, for a call inside the reasoning that never closed.
                 self.unread += 1
             out.append(Event(kind, text))
             self.buf = ""
