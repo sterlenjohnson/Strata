@@ -84,6 +84,54 @@ own `strata serve: prompt` line; the 2026-09-29 speed matrix for the arena era).
 | minor faults | **0/token** with the mapped slices (`--mmap-experts` + slice views) |
 | long-term references | IQ2_XS (arena mode) **37.3 tok/s** decode; IQ3_S **10–12 tok/s** |
 
+## 1b. The pool workers: what the engine plans here, and why the manual count stays
+
+**The guest presents twelve independent cores, and the engine's own plan therefore says eleven workers.** Every
+signal the engine can read says "12 physical cores":
+
+```
+/sys/devices/system/cpu/cpu*/topology/thread_siblings_list   -> cpu0: 0   cpu1: 1   ... cpu11: 11
+/sys/devices/system/cpu/cpu*/topology/core_id                 -> 0..11, all distinct
+/proc/cpuinfo  siblings: 12   cpu cores: 12   core id: 0..11   physical id: 0
+lscpu          CPU(s): 12   Thread(s) per core: 1   Core(s) per socket: 12
+```
+
+Upstream 0.1.47 plans the count from that (`include/strata/kernels/cpu/pool_plan.hpp`, `plan_pool_workers`):
+the topology is known, so it takes the "every physical core but the host's" branch — **12 − 1 = 11** workers
+(11 < 16, so no core is reserved for the engine's other threads). The `logical / 2` fallback that would have
+given 6 only applies when the OS gives *no* core layout, which is not the case here. There is no cgroup CPU
+quota on this box (`/sys/fs/cgroup/cpu.max` does not exist), so the quota bound does not apply either.
+
+**Eleven is on the wrong side of the cliff, by about 20 %:**
+
+| `--pool-workers` | decode tok/s |
+|---|---|
+| **5** | **31.7 – 32.3** |
+| 8 | 26.9 |
+| 10 | 25.6 |
+
+**The six physical cores are only knowable from the host.** The host is a Ryzen 7 3700X (six cores, eight
+threads) and the hypervisor presents two SMT threads per core as twelve independent vCPUs; that pairing is not
+reachable from inside the guest — not from sysfs, not from `/proc/cpuinfo`, not from `lscpu`, and not from
+upstream's own topology code (it dedupes on the `(package, core)` pair, `src/kernels/cpu/pool.cpp`). So the
+engine cannot detect the truth here, and the *measured* count is the only honest input.
+
+**Therefore the explicit `--pool-workers 5` stays**, and the reason is written next to it in the production
+script. It is *below* the plan, so upstream's own "recommend, never force" warning
+(`pool_workers_warning`) stays quiet. **Any future default that changes the worker count has to be measured
+here, not detected** — the plan's §2 table is the measurement.
+
+**Measured, with the engine's own code** (the topology reader and `plan_pool_workers`, 0.1.47, on this guest):
+
+```
+logical processors the process may use: 12
+the container's CPU quota: 0.00 CPUs
+physical cores per package (the host's package first): 12
+the topology is known: yes
+the engine's own default: 11 workers (every physical core but the host's)
+--pool-workers  5: no warning (at or below the plan)
+```
+
 ## 2. What the measurements ruled out (P0, all negative results kept here)
 
 | arm | decode tok/s | verdict |

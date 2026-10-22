@@ -424,3 +424,139 @@ engine's own `strata serve: prompt` line).
 - **The telemetry and the server are rewrites upstream.** `serve/server.py` is 1 798 lines in the fork and 8 486
   upstream; `serve/telemetry.py` 438 against 657. The fork's additions are small and additive, but they have to be
   re-applied by hand onto files that have moved a long way.
+
+## What the execution found (2026-10-21, ticket #3)
+
+The table above was the map; this is what the execution found, and it corrects two of its claims.
+
+### Correction 1: the pack is **not** v4 for this model, and upstream's loader **does** read the fork's v3 file
+
+Rows 17, 18 and step 5 say the fork's `native_experts.txt` is a v3 file that upstream's loader refuses, and that
+upstream's packer writes a v4 file with a per-role `gate,up,down` shard column. **For this model that is not what
+happens**, and the reason is in upstream's own packer (`tools/iq_pack.py`, `expert_layout`):
+
+```python
+files = ["" if w[3] == src else w[3].name for w in ws]
+column = files[0] if len(set(files)) == 1 else ",".join(files)
+n_split += len(set(files)) != 1
+...
+if n_split: head = "... v4 ..." else: head = "... v3 ..."
+```
+
+The v4 column is written **only when a shard boundary falls inside a layer** — one of a layer's three tensors is in
+another shard than the other two (Unsloth's UD-Q4_K_XL: layer 11's down in shard 2, its gate and up in shard 3). In
+Swift, every layer's gate, up and down are in the same shard (layers 0–11 in shard 1, 12–47 in shard 2), so
+`n_split` is 0 and **the file stays v3**. Re-packed with upstream's packer, from the same two shards:
+
+```
+$ python3 tools/iq_pack.py --gguf .../Swift-...-00001-of-00002.gguf --out .../swift_iq3_xxs_0147
+model shards: Swift-...-00001-of-00002.gguf, Swift-...-00002-of-00002.gguf
+index.txt: 1079 tensors, 302 served natively, 0 in extra.bin, arena 1.43 GiB
+conversions.json: 96 tensors converted to the engine's form (96 exact, 0 rounded; max |err| 0)
+```
+
+The new `native_experts.txt` is **byte-identical to the production's**, and so are `index.txt` and `dense.bin`:
+
+```
+$ diff swift_iq3_xxs/native_experts.txt swift_iq3_xxs_0147/native_experts.txt   # no output
+$ cmp  swift_iq3_xxs/dense.bin          swift_iq3_xxs_0147/dense.bin             # no output
+```
+
+And upstream 0.1.47's own loader reads **both** (the loader is `expert_layout_load`, the function the engine calls
+at start-up; the check is `src/kernels/cpu/expert_layout.cpp:453-479`):
+
+```
+/mnt/AI/Strata-data/packs/swift_iq3_xxs_0147
+  LOADED: version v3, native 1, 48 layers x 512 experts, total 42912972800 B, largest blob 2329600 B
+    layer 12: gate=Swift-...-00002-of-00002.gguf up=Swift-...-00002-of-00002.gguf down=Swift-...-00002-of-00002.gguf
+/mnt/AI/Strata-data/packs/swift_iq3_xxs
+  LOADED: version v3, native 1, 48 layers x 512 experts, total 42912972800 B, largest blob 2329600 B
+```
+
+The loader's own words: *"One name covers all three roles. When a shard boundary falls inside a layer the packer
+writes `gate,up,down` instead (v4), an empty field meaning the --native shard."* — so a v3 file with one name per
+layer is read as that name for all three roles, exactly as the fork's reader read it. The fork's file was never the
+problem; the **re-pack is still worth doing** (it is upstream's packer that wrote the pack, and the pack directory
+changes with it), but the refusal the table predicted does not happen, and the v4 column does not appear.
+
+**So the pack's re-pack is "re-made as-is": the same bytes, from upstream's packer, in a new directory.**
+
+### Correction 2: the worker count, measured with the engine's own code
+
+The table's §6 is right, and the number is now measured rather than derived (§1b of the optimization plan):
+the engine's own topology reader and `plan_pool_workers` say **11 workers** on this guest ("every physical core but
+the host's"), and `--pool-workers 5` is below the plan, so the engine's own warning stays quiet.
+
+### The build, exactly
+
+The tree is upstream 0.1.47's, so it is a **full rebuild**, in the CUDA container (the host's nvcc 12.6 cannot
+compile this host's GCC-16 libstdc++ headers — "user-defined literal operator not found" on `0.0bf16`):
+
+```sh
+podman build -t localhost/strata-build:12.8 - <<'EOF'
+FROM docker.io/nvidia/cuda:12.8.1-devel-ubuntu24.04
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build git ca-certificates python3 \
+    && rm -rf /var/lib/apt/lists/*
+EOF
+
+podman run --rm --security-opt label=disable \
+  -v /tmp/opencode/wt/t03:/src:rw -v /mnt/AI/build-0147:/build:rw \
+  localhost/strata-build:12.8 bash -c '
+    cd /build && cmake /src -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 \
+      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON \
+      -DSTRATA_PREFILL_MMQ=OFF -DSTRATA_BUILD_TESTS=OFF -DSTRATA_WERROR=OFF \
+    && ninja -j 8'
+```
+
+`--security-opt label=disable` is needed because this box has SELinux on and the container could not write to the
+bind-mounted build directory otherwise. The **relink** rewrites the link line's `/usr/local/cuda-12.8` to
+`/usr/local/cuda` (the host's 12.6), so the shipped binary binds the host's CUDA:
+
+```sh
+cmd=$(ninja -t commands strata | grep -F -- " -o strata " | tail -1)
+cmd=${cmd//\/usr\/local\/cuda-12.8/\/usr\/local\/cuda}
+eval "$cmd"
+```
+
+and the result is checked with `readelf -d` (RUNPATH `/usr/local/cuda/targets/x86_64-linux/lib`) and with
+`/usr/local/cuda/bin/cuobjdump -lelf build/strata | grep -oE "sm_[0-9]+" | sort | uniq -c` → **65 sm_89, nothing
+else** (the same for `-lptx`).
+
+### The run: a separate tree, a separate port, and the GPU that is not there
+
+The 0.1.47 engine runs from its own tree, **`/mnt/AI/Strata-0147`** (the live production stays at
+`/mnt/AI/Strata`, untouched, and its 8 090 server keeps serving 0.1.27):
+
+```
+/mnt/AI/Strata-0147/build/strata          the engine (plus strata.known-good, the copy kept before every relink)
+/mnt/AI/Strata-0147/serve/                 the 0.1.47 server (upstream 0.2.2's, with the fork's _telemetry_extra)
+/mnt/AI/Strata-0147/strata_control/        the app's helpers the server imports
+/mnt/AI/Strata-0147/tools/                the tokenizer module the server imports
+/mnt/AI/Strata-0147/strata-iq3_xxs.json   the production configuration, on the new pack and the new binary
+/mnt/AI/Strata-0147/run-iq3_xxs.sh         the launcher: --pool-workers 5 and its reason, STRATA_COLD_OVERLAP
+```
+
+The configuration is the production's, unchanged: the same model and the same two shards, `--expert-cache auto`,
+`--prefill 8192`, `--spec 4 --spec-min-p 0.5`, `--mtp`, `--max-context 262144`, `--kv int8 --kv-resident 32768`,
+`--pool-workers 5`, `--vision`, `--vram-reserve-mib 700`, `--mmap-experts`, `--adapt-every 32` — with the pack
+pointing at the **re-packed** directory and the port at **8 091** (the live server keeps 8 090).
+
+**The engine cannot serve on this box while the live production holds the card.** The 0.1.47 engine was started
+with exactly that configuration and it got as far as the pack and the first VRAM allocation:
+
+```
+strata generate: native pack: /mnt/AI/Strata-data/packs/swift_iq3_xxs_0147 experts (largest blob 2.33 MB),
+                 token embedding IQ3_S in mapped host memory (260 MiB, 0.2 s)
+strata generate: cudaMalloc(1538035200) for the weight arena failed (out of memory): 200 MiB of 16024 MiB
+                 VRAM free on this GPU. The arena is allocated first, before the KV and expert caches: another
+                 program (or an engine that is still exiting) holds the rest
+```
+
+The card has 16 024 MiB; the live 0.1.27 engine holds **15 600 MiB** of it (its own log: *"9.12 GiB of VRAM"*
+of expert cache, 1.78 GiB of projections, 1.43 GiB of dense weights, 835 MiB of MTP), so **200–400 MiB** are
+free — the weight arena alone is 1.43 GiB. The 0.1.47 engine needs the same ~15.5 GiB the 0.1.27 one holds, so
+the two cannot share the card. The production stayed up and served through the attempt (a live completion on 8 090
+right after it). **The engine run therefore needs the live production stopped** — which this ticket does not do.
+
+
