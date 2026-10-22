@@ -13,7 +13,7 @@ of a word): faster than you can read.
 
 - **Free and open source.**
 
-> **Jump to:** [How fast?](#how-fast-is-it) · [Which model?](#which-model-should-i-pick) · [Install](#install) ·
+> **Jump to:** [How fast?](#how-fast-is-it) · [In a VM](#the-same-model-on-a-virtual-machine) · [Which model?](#which-model-should-i-pick) · [Install](#install) ·
 > [Using it](#using-it) · [Problems?](#something-went-wrong) · [How it works](#how-does-it-work) ·
 > [All the details](docs/DETAILS.md)
 
@@ -41,6 +41,35 @@ A card with more VRAM is faster, because more of the model fits on the GPU: an R
 
 Every PC is different: `START-HERE.bat --calibrate` measures a few engine settings on yours and keeps the fastest
 (about 5-10 minutes; on the PC above it made the Coder 7% faster).
+
+### The same model on a virtual machine
+
+Strata runs unchanged inside a VM, with the GPU and the NVMe passed through whole. These are the numbers from
+**Swift 1.5 (IQ3_XXS) on a Proxmox VE guest** - a Fedora VM on an OptiPlex 970 Evo, with an **RTX 4060 Ti
+(16 GB)** and a **Samsung 980 Pro** passed through to it, 12 vCPUs and 62 GB of RAM:
+
+| | Swift 1.5 · IQ3_XXS · 4060 Ti (VM) |
+| --- | ---: |
+| **Writes answers** (short chat) | **30.6 tokens/s** |
+| **Writes answers** (128K context) | 31-42 tokens/s - flat from 2 K to 262 K |
+| **Reads your prompt** (37K tokens) | 782 tokens/s warm, 641 cold - a 37K prompt in 48 s |
+| **Context it holds** | **262 144 tokens** (verified end to end) |
+| **Where the experts sit** | 5705 slots, 9.24 GiB of the card's 16 GB |
+
+Two things a VM changes, so the numbers are worth reading with them in mind:
+
+- **The CPU is the ceiling for the answers, not the card.** The expert pool runs at 12.4 GB/s - the AVX-2 kernel
+  rate of this CPU (no AVX-512) - and it does 100% of the expert work: the card sits at **27% and 40 W of 165 W**
+  while the reply is being written.  A 12-vCPU guest is 12 SMT siblings of the host's cores, so widening the pool
+  does not help (5 workers beat 8).
+- **The prompt path is the disk's.** A chunk streams 38.8 GB of expert bytes, which the page cache just holds
+  (44 GB of it against 42.9 GB of free RAM) - so a warm prefill runs at RAM speed and a cold one at the 980 Pro's
+  3.1 GB/s.  The queue depth matters more than the bandwidth: 4 KB page faults at depth 1 give 323 MB/s, the
+  stager's four threads give 2 686 MB/s.
+
+The full picture - VRAM and RAM budgets, where the data goes, the PCIe junction, and the four tight fits - is in
+[the resource-fit report](docs/benchmarks/2026-10-21-strata-resource-fit.html), and the measurements behind it
+are in [the plan](docs/plans/2026-10-21-4060ti-16gb-optimization.md).
 
 **Two or three NVIDIA cards?** Just run `START-HERE.bat`: it lists your cards, says which ones Strata can use, and
 asks whether to share the model across them (recommended when two can). An install made on one card asks once at
