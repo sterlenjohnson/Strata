@@ -668,6 +668,42 @@ what closes P5 (§7).
 
 The production runs with the tier **off**, and the sweep restored it that way.
 
+## 4f. The fused prefill path: 4 % off the prefill, 5 % off the decode (2026-10-22)
+
+`STRATA_PF_FUSED=1` - upstream's fused int8 prompt experts - was the cheap half of the plan's
+P6 and the only upstream lever that attacks the prefill's 54.8 % dequant term directly.  It
+is **not adopted**: it trades decode for prefill, and the workload is 85 % decode.
+
+Measured on the 4060 Ti at the Build run's own scale (~97 K prompt), one knob per arm, a
+fresh engine per arm, a discarded warm-up rep, three measured reps **with the same prompt
+seed paired across the arms**, medians:
+
+| arm | prompt tok | prefill tok/s | TTFT s | decode tok/s | agent s | GPU % |
+|---|---:|---:|---:|---:|---:|---:|
+| base | 97515 | 1034.4 | 96.2 | 32.7 | 102.1 | 75 |
+| **STRATA_PF_FUSED=1** | 97515 | **1070.4** | **91.8** | 29.5 | **99.8 (-2.3 %)** | 74 |
+
+Paired, per prompt seed:
+
+| rep | prefill base -> fused | decode base -> fused |
+|---|---|---|
+| 1 | 990.1 -> 1070.4 (**+8.1 %**) | 32.7 -> 29.5 (**-9.8 %**) |
+| 2 | 1042.6 -> 1048.7 (+0.6 %) | 34.7 -> 33.3 (-4.0 %) |
+| 3 | 1034.4 -> 1084.0 (**+4.8 %**) | 29.8 -> 28.3 (-5.0 %) |
+
+**3 of 3 pairs faster on the prefill (median +4.8 %) and 3 of 3 pairs slower on the decode
+(median -5.0 %).**  Both effects are real, not spread.  The net is **-2.3 % of agent work**,
+and the real workload is 85 % decode: 4 s on a 96 s prefill against 1.6 tok/s of decode for
+the rest of the session.  The production configuration is back to the default.
+
+What it does confirm is that the prefill's cost is not the device's to give back.  The fused
+kernels move the prompt's experts onto the device and the prefill gains 4 % - and the decode,
+which the same path does not touch, loses 5 %.
+
+The **remaining** half of P6 is unchanged and still open: a smaller replica of the expert set
+for the CPU side, which is the only lever on the bytes the pool still moves for the misses.
+That is the part that costs a second copy of the set and a quality audit.
+
 ## 5. Depth sweep, round 2 (after the materialization fix)
 
 One growing session, production config (`--prefill 4096`, streamed walk, `--kv int8 --kv-resident 32768
