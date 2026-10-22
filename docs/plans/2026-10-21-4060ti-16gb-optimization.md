@@ -197,6 +197,49 @@ refusal does not happen: a v3 file with one name per layer is read as that name 
 three roles. The re-pack was done anyway, into its own directory, with upstream's packer, but
 it was never the problem.
 
+## 1d. The 4060 Ti is promoted to engine 0.1.47 (2026-10-21)
+
+**The live engine is 0.1.47.** The tree at `/mnt/AI/Strata` is on the branch
+`production-0147`, its `build/` is engine 0.1.47 (**65 sm_89 SASS cubins**, bound to the
+host's CUDA 12.6), and the engine's own report says:
+
+```
+strata generate: session is up (engine 0.1.47)
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: token graph hit path: 5 705 resident experts, decided on the device
+strata generate: 5 expert-pool workers + the host thread
+strata generate: 5 pool workers on logical processors 1,2,3,4,5, the host thread on 0
+```
+
+The configuration is unchanged apart from the engine: the same model and shards, the same
+production pack (`/mnt/AI/Strata-data/packs/swift_iq3_xxs` - upstream's loader reads the v3
+file, and the re-packed copy is byte-identical), `--prefill 16384`, `--pool-workers 5`,
+`--kv int8 --kv-resident 32768`, `--spec 4`, `--spec-min-p 0.5`, `--expert-cache auto`,
+`--mmap-experts`, `--adapt-every 32`, `--vision`, `--vram-reserve-mib 700`, and the same
+262 144 context.
+
+**The gates passed.** A real request answered correctly, and the **needle probe recalled the
+vault code** at 24 K tokens (`NEEDLE RECALLED`, `not degenerate`) - the plan's correctness
+gate for the prompt path, on the promoted engine.
+
+**The measured row from the committed harness, on the promoted production:** prefill median
+**875.7 tok/s**, decode median **33.3 tok/s** (three reps, distinct seeds, after a discarded
+warm-up rep). That is the confirmation of §4d's clean arm (936.8 / 35.6) on a different set
+of prompt seeds; the spread between the two is the run-to-run spread the plan's protocol
+quotes, not a difference between the engines.
+
+**0.1.27 is kept as the fallback**, untouched, at `/mnt/AI/Strata/build-0127/strata`, and
+`/tmp/opencode/rollback_0127.sh` puts it back: it stops the engine, moves the 0.1.47 binary
+aside as `build/strata.0147`, copies the 0.1.27 binary back, checks the tree out to `main`,
+and restarts. The pack is not touched either way, because the two are byte-identical.
+
+**One trap worth naming, because it nearly went the other way:** the promotion's first
+verification rows read prefill 721.7-827.8 and decode 24.4-31.9, against the clean arm's
+936.8 / 35.6. The cause was not the engine - it was that the promotion script measured
+**without a warm-up rep**, right after a needle probe, on a cold page cache. The rows are
+kept as they were measured, with the `ssd_read_mbs` column showing the cold disk (204-269
+MB/s against the warm arm's ~100-130). With the warm-up, the same engine reads 875.7 / 33.3.
+
 ## 2. What the measurements ruled out (P0, all negative results kept here)
 
 | arm | decode tok/s | verdict |
