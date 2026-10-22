@@ -1,5 +1,9 @@
 # Optimising Strata for one RTX 4060 Ti 16 GB — measured plan
 
+> The visual companion: **[docs/benchmarks/2026-10-21-strata-resource-fit.html](../benchmarks/2026-10-21-strata-resource-fit.html)**
+> — how the engine fits the GPU, the CPU, the SSD and the PCIe link, with the VRAM/RAM budgets, the decode's shape
+> and the four tight fits. Regenerate with `python3 tools/report_fit.py`.
+
 Date: 2026-10-21 (updated with the IQ3_XXS measurements, the 262 K context change and the prefill-correctness bug)
 Model: Swift 1.5 IQ3_XXS (3.06 bpw, 48 MoE layers, 512 experts/layer, top-10 routed), native `qwen4exp.context_length = 262144`, `--kv int8 --kv-resident 32768`, MTP `--spec 4`, 5 pool workers, `--mmap-experts`, `--prefill 1024`.
 Host: Ryzen 7 3700X virtualised to 12 vCPUs (1 thread/core reported), 60 GiB RAM, Samsung 980 PRO 2 TB, RTX 4060 Ti 16 GB (PCIe 4.0 x8, 288 GB/s).
