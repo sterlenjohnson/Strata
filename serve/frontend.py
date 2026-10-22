@@ -1560,6 +1560,9 @@ class OutputParser:
             elif self.state == "rcall" and self._opened_like_a_call(self.buf):
                 # #3441: the same, for a call inside the reasoning that never closed.
                 self.unread += 1
+            if self.state == "rcall" and FUNC_START in self.buf:
+                # #3441: keep the bytes the model wrote, declared or not, so the server can log them.
+                self.unread_text = self.buf[:800]
             if self.state == "rcall" and FUNC_START in text:
                 self.unread_text = text[:800]
             out.append(Event(kind, text))

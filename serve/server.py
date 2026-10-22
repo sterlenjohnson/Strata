@@ -5413,6 +5413,12 @@ class Service:
                 # #3441: the bytes the model wrote.  Without them the failure is a guessing game: the
                 # client gets no call, and the operator cannot tell a drifted form from an undeclared name.
                 print(f"[strata] the block as written: {parser.unread_text!r}", flush=True)
+        elif not parser.rescued and tools:
+            # #3441: a request that declared tools but produced no call at all is the silent case an
+            # operator cannot otherwise see.  Say what was declared, so a name mismatch is visible.
+            declared = [t.get("name") for t in (tools or []) if isinstance(t, dict)]
+            print(f"[strata] no tool call was read, although the request declared {len(declared)} tool(s): "
+                  f"{declared}", flush=True)
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string after all
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
