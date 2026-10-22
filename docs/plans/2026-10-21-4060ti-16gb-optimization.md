@@ -498,6 +498,52 @@ Two things the measurement has to be honest about:
 Production now runs `--prefill 16384`.  The 0.1.47 comparison is to be run at this chunk on
 **both** arms, so the engine version is the only thing that differs.
 
+## 4d. Engine 0.1.47 measured against 0.1.27, and upstream's mechanisms one at a time (2026-10-21)
+
+Five arms on the 4060 Ti, all at chunk 16384 and the production configuration otherwise, one
+knob per arm, a fresh engine per arm, a discarded warm-up rep, then three measured reps with
+distinct prompt seeds and the medians. Scored the plan's way, on one shape for every arm:
+`30627/prefill + 500/decode`.
+
+| arm | prefill tok/s | decode tok/s | hit % | **agent s** | cpu cores | GPU % | W |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0.1.27 (production) | 836.3 | 31.7 | 78.1 | 52.4 | 1 | 71 | 99.5 |
+| **0.1.47 base** | **936.8** | **35.6** | **85.4** | **46.7 (-10.8 %)** | 1 | 72 | 102.4 |
+| 0.1.47 per-layer | 951.1 | 34.3 | 81.7 | 46.8 (-10.7 %) | 1 | 76 | 102.1 |
+| 0.1.47 adapt-overlap | 920.2 | 35.2 | 82.5 | 47.5 (-9.4 %) | 1 | 74 | 101.4 |
+| 0.1.47 cold-overlap **off** | 967.0 | **19.3** | 84.3 | 57.6 (+9.9 %) | **6** | 82 | 91.1 |
+| 0.1.47 pool-workers 11 | 998.6 | 33.1 | 85.1 | 45.8 (-12.6 %) | 1 | 75 | 104.6 |
+
+**0.1.47 is 12 % more prefill and 12 % more decode than 0.1.27**, at the same GPU
+utilisation (72 % against 71 %) - the card is doing more work per unit of GPU time rather than
+waiting on the host, and the agent-work score is **10.8 % better**.
+
+**Upstream's zero-copy path is worth 46 % of the decode, and the `cpu_busy_cores` column says
+exactly why.** `STRATA_COLD_OVERLAP=0` costs 35.6 -> 19.3 tok/s, and the CPU's busy cores go
+from **1 to 6**: with the path off the CPU computes the resident experts, with it on the
+device does. **The hit rate is the same either way (84.3 % against 85.4 %)** - so the
+difference is *where* the resident experts are computed, not how many of them are resident.
+That is the plan's P4, delivered by the upgrade rather than by new engine work.
+
+**Three negative results, kept:**
+
+- **The per-layer admission policy is not a lever here.** Upstream measures it at 2.97 % hit
+  for the global policy against 21.4 % at 8 slots per layer and 70.4 % at 64, and its drain
+  falling 19.076 -> 10.312 ms/token. On this box it is a wash: decode 34.3 against the
+  base's 35.6, and the hit rate *lower* (81.7 % against 85.4 %). The reason is visible in
+  upstream's own R4.2e: **the resident set here is decided by the expert profile**
+  (`--expert-profile`), not by the compulsory-miss policy, so the base already admits the
+  hot experts and the per-layer override takes that away.
+- **`STRATA_ADAPT_OVERLAP=1` is a wash** (35.2 against 35.6 tok/s, 47.5 s against 46.7 s of
+  agent work) - inside the run-to-run spread.
+- **`--pool-workers 11` trades 7 % of the decode for prefill** (33.1 against 35.6 tok/s,
+  998.6 against 936.8 tok/s of prefill). The agent score looks marginally better because it
+  is dominated by the prefill, but the real workload is 85 % decode, so the explicit 5 stays,
+  and §1b's measurement of the cliff still stands.
+
+The production is **0.1.27** and stays so until the upgrade is promoted; the 0.1.47 tree,
+build, pack, configuration and launcher are at `/mnt/AI/Strata-0147`.
+
 ## 5. Depth sweep, round 2 (after the materialization fix)
 
 One growing session, production config (`--prefill 4096`, streamed walk, `--kv int8 --kv-resident 32768
