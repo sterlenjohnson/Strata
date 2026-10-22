@@ -1,13 +1,16 @@
 # The carry-over table: the fork's local delta against upstream 0.1.47
 
 Date: 2026-10-21
-Fork: `Sterl/strata`, engine **0.1.27** import (`a790805`) plus the local delta (`6a51aee`, `3fc1c90`, `609d249`).
+Fork: `Sterl/strata`, engine **0.1.27** import (`a790805`) plus the local delta (`6a51aee`, `3fc1c90`, `609d249`,
+`14d0b7a2`, `d086e834`, `ff48b951`).
 Upstream reference: `Niko1221/Strata` tag `v0.2.2` = app 0.2.2, **engine 0.1.47**
 (`CMakeLists.txt:11: project(strata VERSION 0.1.47 LANGUAGES CXX)`), extracted at `/tmp/opencode/s022/Strata-0.2.2`.
 
-The local delta is +2 372 / −114 lines over 21 source files (`git -C /tmp/opencode/strata-work diff --stat a790805..HEAD`).
-This file is the inventory of that delta against upstream 0.1.47: what each local change does, where it lands
-upstream, and what has to happen to the fork's tree to reach 0.1.47 without losing a local fix.
+The local delta at the integration tip (`ff48b951`) is +2 857 / −114 lines over 27 files: **23 source and tool
+files** (+2 026 / −113) plus the plan, the README, the fit report and the results CSV
+(`git diff --stat a790805..ff48b951`). This file is the inventory of that delta against upstream 0.1.47: what each
+local change does, where it lands upstream, and what has to happen to the fork's tree to reach 0.1.47 without
+losing a local fix.
 
 ## How to read this
 
@@ -33,7 +36,7 @@ Upstream's line numbers are from the extracted `v0.2.2` tree; the fork's are fro
 
 | # | Local file : symbol | What it does | Verdict | Upstream file : symbol | Upstream differs how |
 |---|---|---|---|---|---|
-| 1 | `include/strata/core/expert_io.hpp` : `blob_pointer_stable`, `materialize_expert`, `advise_experts` | free functions over `ExpertSource` (the class's vtable is frozen in the CUDA objects, so no new virtual) | superseded | `include/strata/core/expert_source.hpp:190` `blob_stable`, `:195` `blob_parts`, `:228` `transient`; `src/core/expert_source.cpp:3335` `copy_blob`, `:3361` `copy_blobs` | upstream puts all three behaviours **in the class**: `transient()` says whether a blob may be kept, `blob_stable()` is the stable pointer, `copy_blob()`/`copy_blobs()` is the stable copy |
+| 1 | `include/strata/core/expert_io.hpp` : `blob_pointer_stable`, `materialize_expert`, `advise_experts` | free functions over `ExpertSource` (the plan's rule for this build: the vtable must not move) | superseded | `include/strata/core/expert_source.hpp:190` `blob_stable`, `:195` `blob_parts`, `:228` `transient`; `src/core/expert_source.cpp:3335` `copy_blob`, `:3361` `copy_blobs` | upstream puts all three behaviours **in the class**: `transient()` says whether a blob may be kept, `blob_stable()` is the stable pointer, `copy_blob()`/`copy_blobs()` is the stable copy |
 | 2 | `include/strata/core/expert_source.hpp:93` : `ExpertSource::slices()` | a virtual that hands out an expert's gate/up/down pointers where the source keeps them | superseded | `include/strata/core/expert_source.hpp:195` `blob_parts()`; `src/core/expert_source.cpp:4542` `FileExpertSource::blob_parts` | same contract, a per-part `{p, n, at}` shape, and upstream's is also used for the VRAM cache refill (`src/program/generate.cpp:13115`) |
 | 3 | `include/strata/core/expert_source.hpp:393` : `NativeMappedExpertSource` | a whole `ExpertSource` that maps the GGUF shards and assembles each expert into a 64-slot thread-local ring | superseded | `src/core/expert_source.cpp:1657` `FileExpertSource::open_gguf` (CS-T); `src/program/generate.cpp:5617` `src.set_gguf(o.native_preset)` | upstream's `FileExpertSource` in GGUF mode is the same object: the shards mapped, the blob assembled on demand into a pool of stage buffers with `kStageAge = 3` |
 | 4 | `include/strata/core/expert_source.hpp:434` : `NativeMappedExpertSource::read_into` | reads an expert straight from the shard with `pread` instead of faulting the mapping | already upstream | `src/core/expert_source.cpp:1757` `FileExpertSource::copy_from_files` | upstream preads the same three role spans into the destination at the blob offsets and falls back to the mapping when the page cache already holds them; **on by default** on Linux |
@@ -46,12 +49,12 @@ Upstream's line numbers are from the extracted `v0.2.2` tree; the fork's are fro
 | 11 | `src/prefill/prefill.cpp:88` : `STRATA_PREFILL_STREAM=0` | keeps a chunk of ≥ 2048 on the verified 8-slot staging path | superseded | `src/prefill/prefill.cpp:325` `ring_slots` (`STRATA_PREFILL_RING=8` → `STAGE` for every chunk) | upstream's knob is the ring itself, and upstream's streamed walk is correct (row 10), so the arm is no longer a correctness guard |
 | 12 | `src/prefill/prefill.cpp:1143,1653` : `advise_experts` | the prompt path asks the OS for the layer's experts ahead of the copy | superseded | upstream's io-prefetch workers + `warm`/`advise_pairs` | upstream does it on I/O threads **with a queue**, not with a hint |
 | 13 | `src/prefill/prefill.cpp:1145,1784` : `STRATA_PREFILL_DBG` + the extended timing line | diagnostics for the streamed plan and the materialization | still needed | absent upstream | keep |
-| 14 | `src/core/expert_source.cpp:636,998` : `STRATA_DBG_BLOB`, the hit-path debug print | diagnostics | still needed | absent upstream | keep |
+| 14 | `src/core/expert_source.cpp:636,999` : `STRATA_DBG_BLOB`, the hit-path debug print | diagnostics | still needed | absent upstream | keep |
 | 15 | `include/strata/core/expert_source.hpp:227` + `src/program/generate.cpp:5108` : `ExpertDispatch::hit_launched`, "R4 overlap" | "0 of 0" meant the counter never ran; the report now says so | still needed | `src/program/generate.cpp:16642` still prints `hit_ready of hit_late` | upstream has no launch counter |
 | 16 | `src/core/expert_source.cpp:941` : `STRATA_NO_SLICE_VIEW` | the A/B arm that reassembles a blob per token | superseded | upstream's own off switch is `STRATA_COLD_OVERLAP=0` | upstream has its own on/off for the zero-copy path |
 | 17 | `include/strata/kernels/cpu/expert_layout.hpp` : `gguf_file_up`, `gguf_file_down` + `src/kernels/cpu/expert_layout.cpp` | `native_experts.txt` v3: a shard name per tensor | superseded | `include/strata/kernels/cpu/expert_layout.hpp:30` `gguf_file` (3 × n_layers, per role); `src/kernels/cpu/expert_layout.cpp:453-479` (v4's `gate,up,down` column) | upstream's file format is **v4**, one comma-separated column; the fork's three vectors do not exist upstream |
-| 18 | `tools/iq_pack.py:314-324` | writes the per-tensor shard names | superseded | `tools/iq_pack.py:467-468` | upstream's packer writes the v4 `gate,up,down` column itself |
-| 19 | `src/program/generate.cpp:1773,1780` : the `NativeMappedExpertSource` wiring for `--mmap-experts` | a native pack without `experts.bin` maps the GGUF shards | already upstream | `src/program/generate.cpp:5610-5625` | upstream's `FileExpertSource` does it with `src.set_gguf(o.native_preset)`; no second source class |
+| 18 | `tools/iq_pack.py:317-324` | writes the per-tensor shard names | superseded | `tools/iq_pack.py:467-468` | upstream's packer writes the v4 `gate,up,down` column itself |
+| 19 | `src/program/generate.cpp:1773,1777-1790` : the `NativeMappedExpertSource` wiring for `--mmap-experts` | a native pack without `experts.bin` maps the GGUF shards | already upstream | `src/program/generate.cpp:5610-5625` | upstream's `FileExpertSource` does it with `src.set_gguf(o.native_preset)`; no second source class |
 | 20 | `src/program/generate.cpp:3550` : the `arena_mib` report | the arena's bytes are 0 for a mapped source | superseded | `src/program/generate.cpp:10947` | upstream reports `src.resident_bytes()` under `--mmap-experts` (the RAM copy) and the layout total otherwise — more informative and already right |
 | 21 | `src/program/generate.cpp:444` : `--host-register-mib N` (usage text only) | advertises a flag | drop | upstream has no such flag | the fork's line advertises a flag **no parser implements** (`grep -rn host-register src/` → one hit, the usage line) |
 | 22 | `setup.py` : `offline()`, `--offline`, `STRATA_OFFLINE`, `PREBUILT_URL = ""` | the installer never reaches the network | still needed | upstream's `setup.py` has no offline mode (`grep -n offline setup.py` → prose only) | keep; upstream's `setup.py` is 9 133 lines against the fork's 2 079, so this is a re-apply, not a merge |
@@ -59,6 +62,7 @@ Upstream's line numbers are from the extracted `v0.2.2` tree; the fork's are fro
 | 24 | `serve/server.py` : `_telemetry_extra` | the decode's expert-cache hit rate and the draft acceptance in the metrics | still needed | upstream's `serve/server.py:4341` `start_telemetry` passes `tok_s`, `tok_s_mean`, `prefill_tok_s_mean` only | keep |
 | 25 | `tools/report_fit.py` (new, +392) | the fit report: the VRAM/RAM/PCIe budgets and the decode's shape | still needed | upstream has no `tools/report_fit.py` | keep |
 | 26 | `data/draft_vocab.bin` + `tools/draft_vocab.py` | the CJK draft vocabulary | already upstream | upstream's `data/draft_vocab.bin` is **byte-identical** (md5 `4135aad364e18d71caec866dc37d34e7`); upstream's `tools/draft_vocab.py` is 146 lines against the fork's 94 and adds `--corpus` and the Cyrillic group | nothing to carry; upstream's tool is newer |
+| 27 | `tools/measure.py`, `tools/reps.py`, `tools/sweep_ctx.py` (new, #11) | the measurement harness: one self-describing CSV row per measurement, three reps with a distinct prompt seed each, the depth curve | still needed | upstream's `tools/strata_bench.py` and `bench/bench_vs_llama.py` | upstream's suite writes a shareable report (`README.md` + `results.json` under `bench/results/`), not the fork's 38-column CSV row per arm; the reused-prefix guard (a rep whose prefix came back cached is dropped) has no upstream counterpart |
 
 ## The evidence, area by area
 
@@ -307,9 +311,9 @@ the `cyrillic` group (upstream also ships `draft_vocab_en.bin`, `_fr.bin`, `_cyr
 
 **Verdict: already upstream.** Nothing to carry; take upstream's tool.
 
-### 8. The telemetry and the fit report (rows 23, 24, 25)
+### 8. The telemetry, the fit report and the measurement harness (rows 23, 24, 25, 27)
 
-**Both are fork-only artifacts, and both stay.**
+**All three are fork-only artifacts, and all three stay.**
 
 `serve/telemetry.py`: the fork adds the NVML clock-throttle reasons (with the driver's two past `0x100` decoded),
 the SM/memory clocks, the memory temperature, the power-policy violation time, BAR1, the PCIe replay counter, and
@@ -322,7 +326,16 @@ acceptance, which upstream does not report.
 `tools/report_fit.py` (new, 392 lines) has no upstream counterpart at all: upstream's `tools/` has no
 `report_fit.py`.
 
-**Verdict: both still needed.** They are re-applies, not merges: upstream's telemetry and server files are
+The measurement harness (`tools/measure.py`, `tools/reps.py`, `tools/sweep_ctx.py`, from #11) is likewise
+fork-only. Upstream's `tools/strata_bench.py` and `bench/bench_vs_llama.py` measure the same engine but write a
+**shareable report** — a `README.md` and a `results.json` under `bench/results/` — not the fork's 38-column CSV
+row per arm, and they have no reused-prefix guard: the fork's `tools/reps.py` drops a repetition whose prefix came
+back cached, which is the difference between a prefill number and a cache hit (measured at 30 408 prompt tokens:
+695.6 tok/s on the first rep, then 30 403 of 30 408 tokens *reused*). That guard is the plan's protocol, and it
+survives the upgrade unchanged: the harness talks to the engine over HTTP and reads its own `strata serve:` line,
+so it does not care which engine version is behind the port.
+
+**Verdict: all still needed.** They are re-applies, not merges: upstream's telemetry and server files are
 substantially larger and are rewritten upstream.
 
 ### 9. The remaining local edits (rows 16-21)
@@ -343,8 +356,8 @@ substantially larger and are rewritten upstream.
 In order. The tree changes here; the measurements come later (the plan's own protocol: three reps, medians, the
 engine's own `strata serve: prompt` line).
 
-1. **Take upstream 0.1.47's engine tree as the base**, not the other way round. The fork's delta touches 21 files
-   against upstream files that are 2-5x larger (`src/prefill/prefill.cpp` 1 993 → 5 117 lines,
+1. **Take upstream 0.1.47's engine tree as the base**, not the other way round. The fork's delta touches 23 source
+   and tool files against upstream files that are 2-5x larger (`src/prefill/prefill.cpp` 1 993 → 5 117 lines,
    `src/core/expert_source.cpp` 1 760 → 6 388, `src/program/generate.cpp` 5 166 → 16 697,
    `include/strata/core/expert_source.hpp` 550 → 1 351). Cherry-picking the fork's commits onto upstream would
    fight every one of those files; starting from upstream and re-applying the few survivors is the smaller job.
@@ -367,6 +380,8 @@ engine's own `strata serve: prompt` line).
    - `serve/server.py`: `_telemetry_extra` (the expert hit rate and the draft acceptance).
    - `setup.py`: `offline()`, `--offline`, `STRATA_OFFLINE`, and the empty `PREBUILT_URL`.
    - `tools/report_fit.py`: unchanged; it is standalone.
+   - `tools/measure.py`, `tools/reps.py`, `tools/sweep_ctx.py`: unchanged; they talk to the engine over HTTP and
+     read its own timing line, so they are engine-version independent.
    - `src/program/generate.cpp`: `ExpertDispatch::hit_launched` and the "R4 overlap" report that says the hit path
      never ran.
    - `src/prefill/prefill.cpp` and `src/core/expert_source.cpp`: the three diagnostic arms
