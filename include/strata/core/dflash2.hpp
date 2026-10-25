@@ -1,5 +1,12 @@
 // include/strata/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next on the GPU (CUDA and HIP).
 //
+// Geometry: the pack's cfg lines give the hidden size, the intermediate size, the layer count, the tap layers (fc reads n_taps x hidden) and
+// the block rows, so the other incoai DFlash2 drafters load too (Ornith-1.5-122B: 3072 / 9216 / 6 layers / 8 taps / block 16; Qwen3.6-35B-A3B:
+// 2048 / 6144 / 6 / 8 / 8).  A pack without those keys is Flash-Next's (the defaults below), and Flash-Next runs the same launches as before.
+// What stays fixed (load() refuses anything else): 32 query / 8 K/V heads of 128, selector rank 256 and top-16, a 2-tap conv, hidden a
+// multiple of 512 up to 3072, intermediate a multiple of 512, at most 8 layers, a block of 8 or 16 rows.  An optional f32 `mask_embedding`
+// tensor (Ornith's mask_embedding.safetensors) replaces the target's embedding of the mask token for rows 1 ...
+//
 // incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0) is a block drafter: 5 transformer layers of hidden 2560 that read the target's hidden
 // states (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) as context and, from the last accepted token plus
 // 7 mask tokens, produce 7 draft tokens in one forward pass.  A candidate selector (the head's top-16 per row, a rank-256 bilinear
@@ -32,8 +39,8 @@ class NativeHead;
 
 class Dflash2Drafter {
 public:
-    static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
-    static constexpr int kDrafts = kRows - 1;
+    static constexpr int kMaxRows = 16;       ///< the widest block a pack may have (Flash-Next's: 8 rows, the anchor + 7 masks)
+    static constexpr int kMaxDrafts = kMaxRows - 1;
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
 
     Dflash2Drafter() = default;
@@ -51,19 +58,23 @@ public:
 
     /// A new request: the ring is empty again.
     void reset() { have_ctx_ = 0; }
-    /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
+    /// Context rows without a draft: `n` rows of taps (device, [n][n_taps * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
-    /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
-    /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
+    /// One round: the new context rows (n_new in 1..rows(): the committed window rows, taps device [n_new][n_taps * n_embd], positions pos0 ...),
+    /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get n_drafts() entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
 
-    /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
+    /// Captures the round graphs (n_new = 1..rows()) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
+    int rows() const { return R_; }             ///< block rows (8 for Flash-Next)
+    int n_drafts() const { return R_ - 1; }
+    int n_layers() const { return L_; }
+    int n_inter() const { return I_; }
     const std::vector<int>& tap_layers() const { return taps_; }
     cudaStream_t stream() const { return cs_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
@@ -83,6 +94,13 @@ private:
     bool record_block(cudaStream_t cs, std::string& err);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
+    bool check_geometry(std::string& err) const;
+    // d_meta_ layout for R_ rows: [0, R) context positions, [R, 2R) block positions, 2R anchor token, 2R + 1 anchor position, [3R, 4R) block tokens
+    int m_blk() const { return R_; }
+    int m_atok() const { return 2 * R_; }
+    int m_apos() const { return 2 * R_ + 1; }
+    int m_tok() const { return 3 * R_; }
+    int m_len() const { return 4 * R_; }
     struct Prof;
     Prof* prof_ = nullptr;
     void stamp(const char* name);
@@ -95,9 +113,13 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
     uint64_t vram_ = 0;
+    // the defaults are Flash-Next's: a pack without a key gets them
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int R_ = 8, top_k_ = 16, conv_kernel_ = 2, n_taps_cfg_ = -1;
+    int dynw_ = 640;                ///< a conv kernel projection's width: 2 convs x 2 taps x hidden / conv_group (640 for 2560)
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
+    const float* mask_emb_ = nullptr;   ///< the pack's mask_embedding (device, n_embd), or null: the target's embedding of mask_token_
     int64_t vocab_ = 0;
 
     // target pieces
@@ -110,10 +132,10 @@ private:
     bool bound_ = false;
 
     // device buffers
-    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
+    int32_t* d_meta_ = nullptr;     ///< m_len() ints, see m_blk(); for 8 rows [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
-    int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
+    int32_t* h_out_ = nullptr;      ///< pinned: n_drafts() draft tokens, then from +16 their probabilities
     float* hp_out_ = nullptr;
     float *kring_[8] = {}, *vring_[8] = {};
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;
@@ -131,7 +153,7 @@ private:
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
-    cudaGraphExec_t exec_[kRows + 1] = {};
+    cudaGraphExec_t exec_[kMaxRows + 1] = {};
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;

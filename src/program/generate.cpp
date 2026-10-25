@@ -5490,7 +5490,14 @@ int main(int argc, char** argv) {
                               : multi_gpu || o.batch > 0 || o.serve ? "it is for one card and the CLI run (not --serve, --batch or a layer split) in this build"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
-                if (df2.load(o.draft_model, 0, err)) {
+                const bool df2_loaded = df2.load(o.draft_model, 0, err);
+                if (df2_loaded && (df2.n_embd() != (int) g.n_embd || df2.rows() != 8)) {
+                    // the verifier's taps (the mean of the hyper-connection streams) and the round glue are Flash-Next's: another target's drafter loads
+                    // (Dflash2Drafter takes its geometry from the pack) but is not wired to this engine
+                    err = "dflash2: the pack is a drafter for another target (hidden " + std::to_string(df2.n_embd()) + ", block " + std::to_string(df2.rows()) +
+                          "; this model's hidden is " + std::to_string((int) g.n_embd) + " and its verify glue takes a block of 8)";
+                    std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+                } else if (df2_loaded) {
                     use_df2 = true;
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
                     // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
@@ -16509,10 +16516,10 @@ int main(int argc, char** argv) {
             if (use_df2) {
                 static const bool wait_commit_first = std::getenv("STRATA_DF2_WAITCOMMIT") != nullptr;   // measurement: no overlap with the async commit
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
-                int32_t dd[strata::core::Dflash2Drafter::kDrafts];
-                float pp[strata::core::Dflash2Drafter::kDrafts];
+                int32_t dd[strata::core::Dflash2Drafter::kMaxDrafts];
+                float pp[strata::core::Dflash2Drafter::kMaxDrafts];
                 if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
-                for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                for (size_t i = 0; i < drafts.size() && i < (size_t) df2.n_drafts(); ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
                 // (the window's gather would otherwise wait for them: 1.8 ms a round on strix)
                 if (ss.ple.ready() && ss.ple.table != nullptr) {

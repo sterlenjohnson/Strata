@@ -96,11 +96,15 @@ __global__ void copy_rows_kernel(const float* __restrict__ in, float* __restrict
 
 // ---- attention.  grid (8 K/V heads, kDf2MaxChunks), 128 threads.  The 32 queries (4 heads x 8 rows) of a K/V head share each key tile;
 // S = Q K^T in 4 x 4 register tiles (64 threads), the online softmax per query, O += P V in 4 x 8 register tiles (128 threads).
+// NBLK is the block's row count (its own keys: 8 for Flash-Next, 16 for a 16-row drafter); one launch takes 8 query rows, row0 .. row0 + 7,
+// so a 16-row block runs two launches (row0 0 and 8) that both see all 16 block keys.
 constexpr int AS = 132;   // smem row stride of the Q / K / V tiles (float4 aligned, conflict-free for the 4 x 4 tiles)
 constexpr int PS = 36;    // stride of the transposed probabilities P[key][query]
+template <int NBLK>
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
-                                                       const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant) {
+                                                       const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
+                                                       int row0) {
     __shared__ __align__(16) float Qs[32 * AS];
     __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
     __shared__ __align__(16) float Ps[32 * PS];
@@ -110,7 +114,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nctx = s - lo;
-    const int nkeys = nctx + kDf2Rows;
+    const int nkeys = nctx + NBLK;
     const int k_begin = chunk * kDf2Chunk;
     float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
     if (k_begin >= nkeys) {
@@ -121,7 +125,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, g = a & 3;
-        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
+        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) (row0 + row) * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
         v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
         *reinterpret_cast<float4*>(&Qs[a * AS + d4 * 4]) = v;
     }
@@ -182,7 +186,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
             for (int i = 0; i < 4; ++i)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
+                    const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = row0 + (qi >> 2);
                     bool ok = k < nkeys;
                     if (ok && k < nctx) ok = (lo + k) > (s + row - window);   // s + row - j < window
                     Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
@@ -249,7 +253,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
 
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
 
-__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
+__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int row0) {
     const int a = blockIdx.x;                      // kvh * 32 + qi
     const int kvh = a >> 5, qi = a & 31, d = threadIdx.x;
     float M = -INFINITY;
@@ -264,7 +268,7 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __rest
     }
     const int row = qi >> 2, g = qi & 3;
     // the output row `row`, head kvh * 4 + g, dims d: quant block (kvh * 4 + g) * 4 + d / 32 of the 4096-wide row
-    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, xq, xd);
+    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row0 + row, 32 * HD, xq, xd);
 }
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
@@ -394,7 +398,7 @@ __global__ void conv_quant_kernel(const float* __restrict__ x, const float* __re
 }
 
 // h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization.
-// One block of 1024 threads per row: a warp owns whole 32-blocks (80 of them for 2560), so the quantization needs no exchange.
+// One block of 1024 threads per row: a warp owns whole 32-blocks (80 of them for 2560, at most 3 a warp: H <= 3072), so the quantization needs no exchange.
 __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                                                               float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int H, int group,
                                                               float eps, int8_t* __restrict__ xq, float* __restrict__ xd) {
@@ -686,11 +690,23 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 }
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream) {
-    attn_part_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant);
-    check("attn_part");
-    attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
-    check("attn_merge");
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, int block_rows) {
+    cudaStream_t st = (cudaStream_t) stream;
+    if (block_rows == kDf2Rows) {   // Flash-Next: one pass
+        attn_part_kernel<kDf2Rows><<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, 0);
+        check("attn_part");
+        attn_merge_kernel<<<kDf2Kv * 32, HD, 0, st>>>(part, static_cast<int8_t*>(xq), xd, 0);
+        check("attn_merge");
+        return;
+    }
+    if (block_rows != 2 * kDf2Rows) throw std::invalid_argument("df2_attention: the block must have 8 or 16 rows");
+    if (window - 1 + block_rows > kDf2MaxChunks * kDf2Chunk) throw std::invalid_argument("df2_attention: the window is too wide for the partials");
+    for (int row0 = 0; row0 < block_rows; row0 += kDf2Rows) {   // 8 query rows a pass (the partials buffer is reused: same stream)
+        attn_part_kernel<2 * kDf2Rows><<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, row0);
+        check("attn_part");
+        attn_merge_kernel<<<kDf2Kv * 32, HD, 0, st>>>(part, static_cast<int8_t*>(xq), xd, row0);
+        check("attn_merge");
+    }
 }
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,

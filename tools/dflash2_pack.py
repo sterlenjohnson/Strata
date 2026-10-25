@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Pack the incoai DFlash2 drafter for Qwen3.8-Flash-Next (safetensors) into the engine's runtime file.
+"""Pack an incoai DFlash2 drafter (safetensors) into the engine's runtime file: Qwen3.8-Flash-Next's, and the other geometries
+(Ornith-1.5-122B, Qwen3.6-35B-A3B: core/dflash2.hpp says what the engine runs).
 
-    python tools/dflash2_pack.py model.safetensors config.json out.pack [--bf16]
+    python tools/dflash2_pack.py model.safetensors config.json out.pack [mask_embedding.safetensors]
+
+The optional fourth argument (default: mask_embedding.safetensors beside model.safetensors, when it exists) is the BF16 copy of the
+target's embedding row of the mask token that some drafters ship (Ornith's: GGUF builds of the target store that row as zeros); it is
+packed as the f32 vector "mask_embedding", which the engine uses for the block's mask rows instead of the target's embedding.
 
 Format (little endian): "DF2P", u32 version (1), u32 index_len, a text index (padded with spaces so the data starts on a 4096 multiple), then
 the tensors, each 256-byte aligned at its offset (from the end of the index).  Index lines: "cfg <key> <value>", "t <name> <dtype> <rows>
 <cols> <offset> <bytes>" (a matrix [out][in] is rows x cols; a vector or codebook row set is the leading dims folded into rows), "end".
+The geometry the engine reads from the cfg lines: hidden, inter, layers, taps (the target layer ids, comma separated) and n_taps (their
+count: fc reads n_taps x hidden), block (the block rows), heads / kv_heads / head_dim, rank, top_k, conv_group, conv_kernel, window.  A
+pack written before n_taps existed loads as before (the engine counts the taps line; every other key was there from the start).
 dtypes: "q8_0" (ggml Q8_0 blocks, 34 bytes per 32 values, rows of the weight matrix [out][in] one after the other: what the engine's
 multi-column MMVQ reads), "f32" (norms, the two conv base kernels), "bf16" (the selector's two codebooks: only gathered rows are read).
 The matrices' quantization matches ggml's quantize_row_q8_0 (d = amax / 127, q = round(x / d), d stored as fp16); the research harness
@@ -14,6 +22,7 @@ The matrices' quantization matches ggml's quantize_row_q8_0 (d = amax / 127, q =
 import json
 import struct
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -80,8 +89,9 @@ def quant_q8_0(w):
     return out.tobytes()
 
 
-def pack(st_path, cfg_path, out_path, say=print):
-    """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written."""
+def pack(st_path, cfg_path, out_path, say=print, mask_path=None):
+    """Write the engine's runtime file for the drafter in `st_path` (+ its config.json, and the optional mask embedding file).
+    Returns the number of bytes written."""
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     dc = cfg["dflash_config"]
@@ -119,13 +129,25 @@ def pack(st_path, cfg_path, out_path, say=print):
     for n in ("predecessor_codebook", "successor_codebook"):
         a = raw_bf16(f, "candidate_selector." + n)
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
+    if mask_path:
+        m = SafeTensors(mask_path)
+        names = list(m.header)
+        if len(names) != 1:
+            raise ValueError("%s: expected one tensor (the mask embedding), found %s" % (mask_path, names))
+        w = m.get_float32(names[0]).reshape(-1)
+        if w.shape[0] != cfg["hidden_size"]:
+            raise ValueError("%s: the mask embedding has %d values, the drafter's hidden is %d" % (mask_path, w.shape[0], cfg["hidden_size"]))
+        add("mask_embedding", "f32", w.shape, np.ascontiguousarray(w, np.float32).tobytes())
+        say("mask embedding from %s" % mask_path)
 
     meta = {
         "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
         "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
         "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
-        "vocab": cfg["vocab_size"], "source": "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744",
+        "vocab": cfg["vocab_size"], "source": cfg.get("_name_or_path") or ("incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744" if cfg["hidden_size"] == 2560
+                                                                          else Path(st_path).resolve().parent.name),
+        "n_taps": len(dc["target_layer_ids"]),
     }
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
@@ -157,7 +179,11 @@ def pack(st_path, cfg_path, out_path, say=print):
 def main():
     if len(sys.argv) < 4:
         sys.exit(__doc__)
-    pack(*sys.argv[1:4])
+    mask = sys.argv[4] if len(sys.argv) > 4 else None
+    if mask is None:
+        beside = Path(sys.argv[1]).resolve().parent / "mask_embedding.safetensors"
+        mask = str(beside) if beside.exists() else None
+    pack(*sys.argv[1:4], mask_path=mask)
 
 
 if __name__ == "__main__":

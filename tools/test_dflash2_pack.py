@@ -141,7 +141,30 @@ class PackWithoutTorch(unittest.TestCase):
         sys.argv = ["x", str(self.dir / "model.safetensors"), str(self.dir / "config.json"), str(a)]
         old.main()
         self.pack(b)
-        self.assertEqual(a.read_bytes(), b.read_bytes(), "byte for byte the same file")
+
+        def split(p):   # -> (index lines without the n_taps line the geometry change added, the data after the index)
+            d = p.read_bytes()
+            n = struct.unpack("<I", d[8:12])[0]
+            return [l for l in d[12:12 + n].decode().splitlines() if l.strip() and not l.startswith("cfg n_taps ")], d[12 + n:]
+        self.assertEqual(split(a), split(b), "the same index and byte for byte the same tensors")
+
+    def test_the_geometry_keys_and_the_mask_embedding(self):
+        mask = np.arange(H, dtype=np.float32) / H
+        write_safetensors(self.dir / "mask_embedding.safetensors", {"mask_embedding": mask})
+        out = self.dir / "mask.pack"
+        new.pack(str(self.dir / "model.safetensors"), str(self.dir / "config.json"), str(out), say=lambda *_: None,
+                 mask_path=str(self.dir / "mask_embedding.safetensors"))
+        data = out.read_bytes()
+        index_len = struct.unpack("<I", data[8:12])[0]
+        base = 12 + index_len
+        index = data[12:base].decode().splitlines()
+        for want in ("cfg n_taps 3", "cfg block 8", "cfg taps 1,2,3", "cfg inter %d" % INTER, "cfg layers %d" % L):
+            self.assertIn(want, index)
+        row = next(l.split() for l in index if l.startswith("t mask_embedding "))
+        _t, _name, dtype, rows, cols, off, nbytes = row
+        self.assertEqual((dtype, int(rows), int(cols)), ("f32", H, 1))
+        got = np.frombuffer(data[base + int(off): base + int(off) + int(nbytes)], np.float32)
+        self.assertTrue(np.array_equal(got, (bf16(mask).astype(np.uint32) << 16).view(np.float32)))
 
 
 if __name__ == "__main__":
