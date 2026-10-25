@@ -15,8 +15,12 @@ namespace strata::kernels::cpu {
 
 /// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292).
 inline constexpr size_t kNativeActBytes = 4096;
-/// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292).
-inline constexpr size_t kNativeHBytes = 1024;
+/// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292; Ornith-1.5-122B's
+/// FF 1024: 32 x 34 = 1088 as Q8_0, 4 x 292 = 1168 as Q8_K).
+inline constexpr size_t kNativeHBytes = 4096;   // up to kNativeMaxFF values as Q8_K (2560: 10 x 292 = 2920)
+/// The widest expert FFN the pool's native row buffers hold (ExpertPool::SplitBufMulti::ff; Flash-Next's FF 640 was the old
+/// size, so Ornith-1.5-122B's FF 1024 rows ran into the next token's): native_fmt refuses a wider layer.
+inline constexpr int kNativeMaxFF = 2560;
 
 /// One layer's native expert geometry.
 struct NativeFmt {

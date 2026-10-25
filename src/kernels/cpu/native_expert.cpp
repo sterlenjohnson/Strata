@@ -103,6 +103,11 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         f.tail_off = f.bytes;
         f.bytes += kNvfp4Tail;
     }
+    if (n_ff > kNativeMaxFF) {
+        err = "native experts: FF " + std::to_string(n_ff) + " is wider than the pool's row buffers (kNativeMaxFF " +
+              std::to_string(kNativeMaxFF) + ")";
+        return false;
+    }
     f.act_bytes = ggml_row_size(vdt_g, n_embd);
     f.h_bytes = ggml_row_size(vdt_d, n_ff);
     if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {

@@ -1,0 +1,1096 @@
+--- a/src/nemotron_h/nh_engine.cu
++++ b/src/nemotron_h/nh_engine.cu
+@@ -29,6 +29,7 @@
+ #include "strata/prefill/gemm.hpp"
+ 
+ #include "nh_kernels.cuh"
++#include "nh_dflash.cuh"
+ 
+ #include <cublas_v2.h>
+ #include <cuda_fp16.h>
+@@ -45,6 +46,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <deque>
++#include <iterator>
+ #include <fstream>
+ #include <iostream>
+ #include <map>
+@@ -553,6 +555,275 @@
+     return true;
+ }
+ 
++// ------------------------------------------------------------------------------------------------ the DFlash drafter
++// Nemotron 3.5 Bolt's `dflash-*.gguf` (architecture `dflash` + `lilicorr.*`): upstream llama.cpp's model
++// (src/models/dflash.cpp, common/speculative.cpp), re-done on this engine's kernels.
++//   * context: the target's residual stream at the input of sublayers target_layers[k] (6 x 4096) -> fc -> RMS norm
++//     (enc.output_norm) = g; per draft layer K = rope(k_norm(wk g)), V = wv g into a sliding-window (1024) ring;
++//   * draft: the block [last token, MASK x 7] at positions pos .. pos+7 through 5 layers, each with the grouped
++//     dynamic 2-tap convolutions (attn_conv / ffn_conv: in on the normed input, out on the sublayer's output), a
++//     non-causal attention with sinks over [the window's context | the block], a SwiGLU FFN; output_norm, the
++//     target's head;
++//   * LiLiCorr: top-8 candidates of each of the 7 draft positions (nodes = 7 x 8) scored by a 2-layer transformer
++//     over the nodes (token, draft-hidden, logit features, slot/rank embeddings) into pairwise transition scores;
++//     the draft is the greedy walk over that lattice from the anchor (g of the last committed position).
++// Matrices: NVFP4 (with .scale) and BF16 -> Q8_0 at load (the native MMVQ / GEMM take Q8_0); LiLiCorr's F32
++// matrices stay F32 (f32mm).
++std::vector<uint8_t> f32_to_q8_0(const float* x, int64_t n_in, int64_t n_out) {
++    const int64_t nb = n_in / 32;
++    std::vector<uint8_t> out((size_t) (n_out * nb * 34));
++    for (int64_t r = 0; r < n_out; ++r)
++        for (int64_t b = 0; b < nb; ++b) {
++            const float* v = x + r * n_in + b * 32;
++            float amax = 0.f;
++            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
++            const float dq = amax / 127.f, id = dq != 0.f ? 1.f / dq : 0.f;
++            uint8_t* q8 = out.data() + (size_t) ((r * nb + b) * 34);
++            const __half hd = __float2half(dq);
++            std::memcpy(q8, &hd, 2);
++            for (int i = 0; i < 32; ++i) q8[2 + i] = (uint8_t) (int8_t) std::lrintf(v[i] * id);
++        }
++    return out;
++}
++
++struct DfLayer {
++    const float *attn_norm, *ffn_norm, *q_norm, *k_norm, *sinks, *attn_cbase, *ffn_cbase;
++    Mat wq, wk, wv, wo, attn_conv, ffn_conv, gate, up, down;
++};
++struct LcLayer {
++    const float *attn_norm, *mlp_norm, *in_proj, *in_proj_b, *out_b, *mlp0_b, *mlp2_b;
++    Mat out_proj, mlp0, mlp2;
++};
++struct Dflash {
++    int n_layers = 0, N = 0, H = 0, HKV = 0, FF = 0, block = 8, conv_k = 2, conv_g = 16, window = 1024, mask = 0;
++    float eps = 1e-6f, rope_base = 10000.f;
++    std::vector<int> taps;          // target sublayers whose input is tapped (fc's input order)
++    std::vector<Mat> fc;            // fc split by tap: [k] = fc's columns k*N .. (k+1)*N
++    const float *enc_norm = nullptr, *out_norm = nullptr;
++    std::vector<DfLayer> L;
++    // LiLiCorr
++    int hidden = 0, topk = 0, heads = 0, lc_layers = 0, fdim = 0, mlp = 0;
++    float vec_eps = 1e-4f, logit_scale = 1.f;
++    Mat token_proj, pass_proj, ctx_proj;
++    const float *token_b, *pass_b, *ctx_b, *fnorm_w, *fnorm_b, *f1_w, *f1_b, *f3_w, *f3_b, *slot_e, *rank_e, *abias;
++    const float *out_norm_l, *anchor_norm, *fin_w, *fin_b, *out_w, *out_b, *in_w, *in_b, *aout_w, *aout_b;
++    std::vector<LcLayer> LL;
++    size_t bytes = 0;
++};
++
++bool load_dflash(const std::string& path, const Model& tm, Dflash& d, std::string& err) {
++    const auto t0 = Clock::now();
++    const strata::GgufModel gm = strata::GgufModel::open(path);
++    const strata::MetaValue* arch = meta(gm, "general.architecture");
++    if (!arch || arch->s != "dflash") { err = "--dflash: not a dflash GGUF"; return false; }
++    auto num = [&](const std::string& k, double dflt) {
++        const strata::MetaValue* v = meta(gm, k);
++        return v ? v->num() : dflt;
++    };
++    d.n_layers = (int) num("dflash.block_count", 0);
++    d.N = (int) num("dflash.embedding_length", 0);
++    d.H = (int) num("dflash.attention.head_count", 0);
++    d.HKV = (int) num("dflash.attention.head_count_kv", 0);
++    d.FF = (int) num("dflash.feed_forward_length", 0);
++    d.block = (int) num("dflash.block_size", 0);
++    d.conv_k = (int) num("dflash.conv_kernel_size", 0);
++    d.conv_g = (int) num("dflash.conv_group_size", 0);
++    d.window = (int) num("dflash.attention.sliding_window", 0);
++    d.eps = (float) num("dflash.attention.layer_norm_rms_epsilon", 1e-6);
++    d.rope_base = (float) num("dflash.rope.freq_base", 10000.0);
++    d.mask = (int) num("tokenizer.ggml.mask_token_id", -1);
++    d.hidden = (int) num("lilicorr.hidden_size", 0);
++    d.topk = (int) num("lilicorr.candidate_topk", 0);
++    d.heads = (int) num("lilicorr.num_heads", 0);
++    d.lc_layers = (int) num("lilicorr.num_layers", 0);
++    d.fdim = (int) num("lilicorr.factor_dim", 0);
++    d.mlp = (int) num("lilicorr.mlp_hidden_size", 0);
++    d.vec_eps = (float) num("lilicorr.vector_eps", 1e-4);
++    d.logit_scale = (float) num("lilicorr.logit_scale", 1.0);
++    const int key_len = (int) num("dflash.attention.key_length", 0);
++    const bool causal = num("dflash.attention.causal", 1) != 0;
++    const strata::MetaValue* tl = meta(gm, "dflash.target_layers");
++    if (tl && tl->type == strata::MetaType::ARRAY)
++        for (const auto& it : tl->items) d.taps.push_back((int) it.num());
++    // what this implementation covers (the Bolt drafter): LiLiCorr on, no DFlash2 selector, no DSpark head, the
++    // SWA pattern all-sliding, a 2-tap conv, the hidden the target's
++    const strata::MetaValue* swp = meta(gm, "dflash.attention.sliding_window_pattern");
++    bool all_swa = swp && swp->type == strata::MetaType::ARRAY && (int) swp->items.size() == d.n_layers;
++    if (all_swa) for (const auto& it : swp->items) all_swa &= it.num() != 0;
++    if (d.N != tm.g.N || key_len != 128 || d.H * 128 != d.N || d.HKV <= 0 || d.H % d.HKV || d.block != 8 || d.conv_k < 1 ||
++        d.conv_g <= 0 || d.N % d.conv_g || d.window <= 0 || d.window + 16 > kDfMaxKeys || causal || !all_swa ||
++        d.taps.empty() || d.topk <= 0 || d.topk > 8 || d.hidden != d.heads * 128 || d.lc_layers <= 0 ||
++        (d.block - 1) * d.topk > 64 || d.mask < 0 || num("dflash.selector_top_k", 0) != 0 || gm.find("markov_w1.weight") ||
++        gm.find("d2t") || gm.find("output.weight") || gm.find("token_embd.weight")) {
++        err = "--dflash: a drafter geometry this implementation does not take (it is written for Bolt's LiLiCorr "
++              "drafter: block 8, head 128, all-SWA non-causal, LiLiCorr top-k <= 8, the target's embedding and head)";
++        return false;
++    }
++    for (int t : d.taps)
++        if (t < 0 || t >= tm.g.n_layers) { err = "--dflash: a target layer outside the model"; return false; }
++    auto find = [&](const std::string& name) -> const strata::TensorInfo* {
++        const strata::TensorInfo* t = gm.find(name);
++        if (!t) {
++            std::fprintf(stderr, "strata-nh: --dflash: missing %s\n", name.c_str());
++            std::exit(1);
++        }
++        return t;
++    };
++    auto f32 = [&](const std::string& name) -> const float* {
++        size_t s = 0;
++        const strata::TensorInfo* t = gm.find(name, &s);
++        if (!t) { std::fprintf(stderr, "strata-nh: --dflash: missing %s\n", name.c_str()); std::exit(1); }
++        d.bytes += t->elements() * 4;
++        return upload_f32(*t, gm.shard(s).tensor_data(*t));
++    };
++    // a matrix as Q8_0 rows (host bytes): NVFP4 (its .scale folded in), BF16/F16/F32 quantized, Q8_0 as is
++    auto q8_host = [&](const std::string& name, int& n_in, int& n_out) -> std::vector<uint8_t> {
++        size_t s = 0;
++        const strata::TensorInfo* t = gm.find(name, &s);
++        if (!t) { std::fprintf(stderr, "strata-nh: --dflash: missing %s\n", name.c_str()); std::exit(1); }
++        n_in = (int) t->shape[0];
++        n_out = (int) t->shape[1];
++        if (n_in % 64) { std::fprintf(stderr, "strata-nh: --dflash: %s has rows of %d\n", name.c_str(), n_in); std::exit(1); }
++        const std::string base = name.substr(0, name.size() - 7);   // ".weight"
++        float scale2 = 1.f;
++        size_t ss = 0;
++        if (const strata::TensorInfo* ts = gm.find(base + ".scale", &ss)) {
++            if (ts->elements() != 1 || ts->type != 0) { std::fprintf(stderr, "strata-nh: %s.scale is not one F32\n", base.c_str()); std::exit(1); }
++            std::memcpy(&scale2, gm.shard(ss).tensor_data(*ts), 4);
++            if (t->type != kTypeNvfp4) { std::fprintf(stderr, "strata-nh: %s: a .scale on a non-NVFP4 matrix\n", name.c_str()); std::exit(1); }
++        }
++        const uint8_t* src = gm.shard(s).tensor_data(*t);
++        if (t->type == kTypeNvfp4) return nvfp4_to_q8_0(src, n_in, n_out, scale2);
++        if (t->type == kTypeQ8_0) return std::vector<uint8_t>(src, src + strata::tensor_payload_bytes(*t));
++        std::vector<float> h((size_t) n_in * n_out);
++        if (t->type == 0) std::memcpy(h.data(), src, h.size() * 4);
++        else if (t->type == 30) for (size_t i = 0; i < h.size(); ++i) h[i] = bf16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
++        else if (t->type == 1) for (size_t i = 0; i < h.size(); ++i) h[i] = f16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
++        else { std::fprintf(stderr, "strata-nh: --dflash: %s is %s\n", name.c_str(), t->type_name()); std::exit(1); }
++        return f32_to_q8_0(h.data(), n_in, n_out);
++    };
++    auto up = [&](const std::vector<uint8_t>& q, int n_in, int n_out) -> Mat {
++        Mat w;
++        w.type = kTypeQ8_0;
++        w.n_in = n_in;
++        w.n_out = n_out;
++        uint8_t* p = nullptr;
++        CK(cudaMalloc(&p, q.size()));
++        CK(cudaMemcpy(p, q.data(), q.size(), cudaMemcpyHostToDevice));
++        d.bytes += q.size();
++        w.d = p;
++        return w;
++    };
++    auto mat = [&](const std::string& name) -> Mat {
++        int ni = 0, no = 0;
++        const std::vector<uint8_t> q = q8_host(name, ni, no);
++        return up(q, ni, no);
++    };
++    {   // fc [taps * N -> N], split by tap (a Q8_0 row is 34-byte blocks of 32: the slice of tap k is blocks k*N/32 ..)
++        int ni = 0, no = 0;
++        const std::vector<uint8_t> q = q8_host("fc.weight", ni, no);
++        if (ni != (int) d.taps.size() * d.N || no != d.N) { err = "--dflash: fc.weight is not [taps x N -> N]"; return false; }
++        const size_t row = (size_t) ni / 32 * 34, part = (size_t) d.N / 32 * 34;
++        for (size_t k = 0; k < d.taps.size(); ++k) {
++            std::vector<uint8_t> s((size_t) no * part);
++            for (int r = 0; r < no; ++r) std::memcpy(s.data() + (size_t) r * part, q.data() + (size_t) r * row + k * part, part);
++            d.fc.push_back(up(s, d.N, no));
++        }
++    }
++    d.enc_norm = f32("enc.output_norm.weight");
++    d.out_norm = f32("output_norm.weight");
++    auto B = [](int l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
++    for (int l = 0; l < d.n_layers; ++l) {
++        DfLayer y;
++        y.attn_norm = f32(B(l, "attn_norm.weight"));
++        y.ffn_norm = f32(B(l, "ffn_norm.weight"));
++        y.q_norm = f32(B(l, "attn_q_norm.weight"));
++        y.k_norm = f32(B(l, "attn_k_norm.weight"));
++        y.sinks = f32(B(l, "attn_sinks.weight"));
++        y.attn_cbase = f32(B(l, "attn_conv_base"));
++        y.ffn_cbase = f32(B(l, "ffn_conv_base"));
++        y.wq = mat(B(l, "attn_q.weight"));
++        y.wk = mat(B(l, "attn_k.weight"));
++        y.wv = mat(B(l, "attn_v.weight"));
++        y.wo = mat(B(l, "attn_output.weight"));
++        y.attn_conv = mat(B(l, "attn_conv_proj.weight"));
++        y.ffn_conv = mat(B(l, "ffn_conv_proj.weight"));
++        y.gate = mat(B(l, "ffn_gate.weight"));
++        y.up = mat(B(l, "ffn_up.weight"));
++        y.down = mat(B(l, "ffn_down.weight"));
++        const int proj = 2 * d.conv_k * (d.N / d.conv_g);
++        const strata::TensorInfo* cb = find(B(l, "attn_conv_base"));
++        if (y.wq.n_out != d.N || y.wk.n_out != d.HKV * 128 || y.wv.n_out != d.HKV * 128 || y.attn_conv.n_out != proj ||
++            y.ffn_conv.n_out != proj || y.gate.n_out != d.FF || y.down.n_in != d.FF || cb->elements() != (uint64_t) 2 * d.conv_k * d.N) {
++            err = "--dflash: " + B(l, "tensors have unexpected shapes");
++            return false;
++        }
++        d.L.push_back(y);
++    }
++    // LiLiCorr: its blocks are blk.<n_layers + i>, the feature MLP blk.<n_layers + lc_layers>
++    const int fb = d.n_layers + d.lc_layers;
++    d.token_proj = mat("lilicorr.token_proj.weight");
++    d.token_b = f32("lilicorr.token_proj.bias");
++    d.pass_proj = mat("lilicorr.pass_hidden_proj.weight");
++    d.pass_b = f32("lilicorr.pass_hidden_proj.bias");
++    d.ctx_proj = mat("lilicorr.context_proj.weight");
++    d.ctx_b = f32("lilicorr.context_proj.bias");
++    d.fnorm_w = f32(B(fb, "ffn_norm.weight"));
++    d.fnorm_b = f32(B(fb, "ffn_norm.bias"));
++    d.f1_w = f32(B(fb, "ffn_up.weight"));
++    d.f1_b = f32(B(fb, "ffn_up.bias"));
++    d.f3_w = f32(B(fb, "ffn_down.weight"));
++    d.f3_b = f32(B(fb, "ffn_down.bias"));
++    d.slot_e = f32("lilicorr.slot_embedding.weight");
++    d.rank_e = f32("lilicorr.rank_embedding.weight");
++    d.abias = f32("lilicorr.attention_bias.bias");
++    d.out_norm_l = f32("lilicorr.output_norm.weight");
++    d.anchor_norm = f32("lilicorr.anchor_norm.weight");
++    d.fin_w = f32("lilicorr.factor_input_proj.weight");
++    d.fin_b = f32("lilicorr.factor_input_proj.bias");
++    d.out_w = f32("lilicorr.out_head.weight");
++    d.out_b = f32("lilicorr.out_head.bias");
++    d.in_w = f32("lilicorr.in_head.weight");
++    d.in_b = f32("lilicorr.in_head.bias");
++    d.aout_w = f32("lilicorr.anchor_out_head.weight");
++    d.aout_b = f32("lilicorr.anchor_out_head.bias");
++    {
++        const int nodes = (d.block - 1) * d.topk;
++        const strata::TensorInfo* ab = find("lilicorr.attention_bias.bias");
++        const strata::TensorInfo* f1 = find(B(fb, "ffn_up.weight"));
++        const strata::TensorInfo* ow = find("lilicorr.out_head.weight");
++        if (ab->elements() != (uint64_t) nodes * nodes * d.heads || f1->shape[0] != 5 || (int) f1->shape[1] != d.hidden ||
++            (int) ow->shape[1] != d.fdim || d.token_proj.n_out != d.hidden || d.pass_proj.n_in != d.N ||
++            find("lilicorr.slot_embedding.weight")->elements() != (uint64_t) (d.block - 1) * d.hidden ||
++            find("lilicorr.rank_embedding.weight")->elements() != (uint64_t) d.topk * d.hidden ||
++            find("lilicorr.factor_input_proj.weight")->shape[0] != (uint64_t) 3 * d.hidden) {
++            err = "--dflash: LiLiCorr tensors have unexpected shapes";
++            return false;
++        }
++    }
++    for (int i = 0; i < d.lc_layers; ++i) {
++        const int b = d.n_layers + i;
++        LcLayer y;
++        y.attn_norm = f32(B(b, "attn_norm.weight"));
++        y.mlp_norm = f32(B(b, "ffn_norm.weight"));
++        y.in_proj = f32("lilicorr.layers." + std::to_string(i) + ".attn.in_proj.weight");
++        y.in_proj_b = f32("lilicorr.layers." + std::to_string(i) + ".attn.in_proj.bias");
++        y.out_proj = mat(B(b, "attn_output.weight"));
++        y.out_b = f32(B(b, "attn_output.bias"));
++        y.mlp0 = mat(B(b, "ffn_up.weight"));
++        y.mlp0_b = f32(B(b, "ffn_up.bias"));
++        y.mlp2 = mat(B(b, "ffn_down.weight"));
++        y.mlp2_b = f32(B(b, "ffn_down.bias"));
++        if (y.mlp0.n_out != d.mlp || y.out_proj.n_in != d.hidden) { err = "--dflash: LiLiCorr layer shapes"; return false; }
++        d.LL.push_back(y);
++    }
++    std::fprintf(stderr, "strata-nh: DFlash drafter %s: %d layers, block %d, taps", path.c_str(), d.n_layers, d.block);
++    for (int t : d.taps) std::fprintf(stderr, " %d", t);
++    std::fprintf(stderr, ", window %d, mask %d; LiLiCorr top-%d x %d layers; %.2f GiB on the GPU (Q8_0) in %.1f s\n", d.window,
++                 d.mask, d.topk, d.lc_layers, (double) d.bytes / (1 << 30), ms_since(t0) / 1000.0);
++    return true;
++}
++
+ // ------------------------------------------------------------------------------------------------ the expert stream
+ /// The prompt path's expert stream: the non-resident experts of the forward's MoE layers, in order, through a ring
+ /// of `nr` VRAM buffers.  A copy thread reads each expert from the mapped GGUF (into a pinned bounce slot, or
+@@ -879,6 +1150,268 @@
+     // --dump-layers: every main forward's sublayer outputs (the residual x), [pos][layer][N] f32 (parity.py)
+     FILE* dump_f = nullptr;
+     std::vector<float> dump_buf;
++    // ---- the DFlash drafter (--dflash; see load_dflash): the context taps ride on every main forward, a step drafts
++    // a block and verifies it with the same window as --mtp (the Mamba state committed for the accepted rows only)
++    const Dflash* df = nullptr;
++    int df_n = 0, df_R = 0;            // drafts per step (<= block - 1); ring cells (>= window + block, >= the chunk)
++    std::vector<int> df_tap;           // per target sublayer: its index among the taps (-1: none)
++    std::vector<__half*> df_kr, df_vr; // per draft layer: the context K / V ring [cell][HKV][128]
++    float *df_acc = nullptr, *df_g = nullptr, *df_k = nullptr, *df_v = nullptr, *df_anchor = nullptr;
++    float *dx_ = nullptr, *dh_ = nullptr, *dh2_ = nullptr, *ddyn = nullptr, *dq_ = nullptr, *dk_ = nullptr, *dv_ = nullptr;
++    float *dat = nullptr, *dy_ = nullptr, *dy2_ = nullptr, *dg_ = nullptr, *du_ = nullptr, *dhout = nullptr, *dlog = nullptr;
++    void* dq8 = nullptr;
++    __half* dx16 = nullptr;
++    int32_t *dtok = nullptr, *dcand = nullptr;
++    float* dfeat = nullptr;
++    float *lc_emb = nullptr, *lc_tok = nullptr, *lc_pass = nullptr, *lc_f0 = nullptr, *lc_f = nullptr, *lc_x = nullptr,
++          *lc_a = nullptr, *lc_qkv = nullptr, *lc_ao = nullptr, *lc_t = nullptr, *lc_m0 = nullptr, *lc_anc = nullptr,
++          *lc_ancn = nullptr, *lc_fin = nullptr, *lc_fac = nullptr, *lc_out = nullptr, *lc_in = nullptr, *lc_aout = nullptr,
++          *lc_sc = nullptr;
++    float *h_dlog = nullptr, *h_sc = nullptr, *h_feat = nullptr;
++    int32_t* h_cand = nullptr;
++    long long df_offered = 0, df_accepted = 0, df_steps = 0;
++    double df_draft_ms = 0, df_verify_ms = 0;
++    size_t df_vram = 0;
++
++    void init_dflash() {
++        const Dflash& D = *df;
++        const Geo& g = m->g;
++        size_t fr0 = 0, fr1 = 0, tot = 0;
++        CK(cudaDeviceSynchronize());
++        CK(cudaMemGetInfo(&fr0, &tot));
++        const size_t T = (size_t) tmax, N = (size_t) g.N, B = (size_t) D.block, KV = (size_t) D.HKV * 128;
++        const size_t nodes = (B - 1) * D.topk, hid = (size_t) D.hidden, proj = (size_t) 2 * D.conv_k * (D.N / D.conv_g);
++        df_R = std::max(tmax, D.window + 16);
++        df_tap.assign((size_t) g.n_layers, -1);
++        for (size_t k = 0; k < D.taps.size(); ++k) df_tap[(size_t) D.taps[k]] = (int) k;
++        for (int l = 0; l < D.n_layers; ++l) {
++            df_kr.push_back(dalloc_t<__half>((size_t) df_R * KV));
++            df_vr.push_back(dalloc_t<__half>((size_t) df_R * KV));
++        }
++        df_acc = dalloc(T * N); df_g = dalloc(T * N); df_k = dalloc(T * KV); df_v = dalloc(T * KV); df_anchor = dalloc(N);
++        for (float** b : {&dx_, &dh_, &dh2_, &dq_, &dat, &dy_, &dy2_, &dhout}) *b = dalloc(B * N);
++        ddyn = dalloc(B * proj); dk_ = dalloc(B * KV); dv_ = dalloc(B * KV);
++        dg_ = dalloc(B * D.FF); du_ = dalloc(B * D.FF); dlog = dalloc(B * g.V);
++        CK(cudaMalloc(&dq8, K::native_q8_1_bytes(std::max(D.FF, D.N), 1) * B));
++        dx16 = dalloc_t<__half>(std::max<size_t>(T, 64) * std::max<size_t>(N, (size_t) D.mlp));
++        dtok = dalloc_t<int32_t>(B); dcand = dalloc_t<int32_t>(nodes); dfeat = dalloc(nodes * 5);
++        lc_emb = dalloc(nodes * N);
++        for (float** b : {&lc_tok, &lc_f0, &lc_f, &lc_x, &lc_a, &lc_ao, &lc_t, &lc_fac}) *b = dalloc(nodes * hid);
++        lc_pass = dalloc(B * hid); lc_qkv = dalloc(nodes * 3 * hid); lc_fin = dalloc(nodes * 3 * hid);
++        lc_m0 = dalloc(nodes * D.mlp); lc_anc = dalloc(hid); lc_ancn = dalloc(hid);
++        lc_out = dalloc(nodes * D.fdim); lc_in = dalloc(nodes * D.fdim); lc_aout = dalloc(D.fdim);
++        lc_sc = dalloc(64 * 64);
++        CK(cudaHostAlloc((void**) &h_dlog, (B - 1) * g.V * 4, cudaHostAllocDefault));
++        CK(cudaHostAlloc((void**) &h_sc, 64 * 64 * 4, cudaHostAllocDefault));
++        CK(cudaHostAlloc((void**) &h_feat, nodes * 5 * 4, cudaHostAllocDefault));
++        CK(cudaHostAlloc((void**) &h_cand, nodes * 4, cudaHostAllocDefault));
++        CK(cudaDeviceSynchronize());
++        CK(cudaMemGetInfo(&fr1, &tot));
++        df_vram = D.bytes + (fr0 - fr1);
++        std::fprintf(stderr, "strata-nh: DFlash: %d drafts a step, ring %d cells; %.2f GiB of VRAM (weights %.2f + buffers %.2f)\n",
++                     df_n, df_R, (double) df_vram / (1 << 30), (double) D.bytes / (1 << 30), (double) (fr0 - fr1) / (1 << 30));
++    }
++    /// out [T][n_out] = w x on the drafter's own scratch (its rows are wider than the engine's q8 / x16)
++    void dmm(const Mat& w, const float* xin, float* out, int T) {
++        if (T > kGemmT) {
++            k_to_f16<<<grid1((int64_t) w.n_in * T), kThreads, 0, st>>>(xin, dx16, (int64_t) w.n_in * T);
++            gemm.native((const uint16_t*) dx16, w.type, w.d, out, T, w.n_out, w.n_in);
++        } else {
++            K::native_quantize_q8_1(xin, dq8, w.n_in * T, 1, st);
++            mmq(w, dq8, out, T);
++        }
++    }
++    void bias(float* xp, const float* b, int n, int T, int act = 0) {
++        k_df_bias_act<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xp, b, n, (int64_t) n * T, act);
++    }
++    /// A main forward's tap: x (the residual at the input of sublayer l) through fc's slice, summed into df_acc.
++    void df_tap_layer(size_t l, int T) {
++        const int N = m->g.N;
++        if (l == 0) CK(cudaMemsetAsync(df_acc, 0, (size_t) T * N * 4, st));
++        const int k = df_tap[l];
++        if (k < 0) return;
++        dmm(df->fc[(size_t) k], x, df_g, T);
++        k_df_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(df_acc, df_g, (int64_t) T * N);
++    }
++    /// After a main forward over positions p0 .. p0+T-1: g = norm(fc(taps)), every draft layer's K / V into the ring.
++    void df_context(int T, int64_t p0) {
++        const Dflash& D = *df;
++        const int N = m->g.N, KV = D.HKV * 128;
++        k_rms_ld<<<T, kThreads, 0, st>>>(df_acc, N, D.enc_norm, df_g, N, N, D.eps);
++        for (int l = 0; l < D.n_layers; ++l) {
++            const DfLayer& y = D.L[(size_t) l];
++            dmm(y.wk, df_g, df_k, T);
++            dmm(y.wv, df_g, df_v, T);
++            k_df_norm_rope<<<dim3(T, D.HKV), 128, 0, st>>>(df_k, KV, y.k_norm, D.eps, p0, D.rope_base);
++            k_df_ring_store<<<dim3(T, D.HKV), 128, 0, st>>>(df_k, df_v, df_kr[(size_t) l], df_vr[(size_t) l], D.HKV, p0, df_R);
++        }
++    }
++    /// The block [x_tok, MASK ...] at positions pos .. pos+block-1 -> n drafts (the LiLiCorr lattice's greedy walk).
++    void df_draft(int x_tok, int n, std::vector<int32_t>& drafts) {
++        const Dflash& D = *df;
++        const Geo& g = m->g;
++        const int N = g.N, B = D.block, KV = D.HKV * 128, proj = 2 * D.conv_k * (D.N / D.conv_g), S = B - 1;
++        const int nodes = S * D.topk, hid = D.hidden, tk = D.topk;
++        const float scale = 1.0f / sqrtf(128.f);
++        CK(cudaStreamSynchronize(st));
++        hpin[16] = x_tok;
++        for (int i = 1; i < B; ++i) hpin[16 + i] = D.mask;
++        CK(cudaMemcpyAsync(dtok, hpin + 16, (size_t) B * 4, cudaMemcpyHostToDevice, st));
++        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, dtok, B, N, dx_, st);
++        const unsigned gBN = grid1((int64_t) B * N);
++        for (int l = 0; l < D.n_layers; ++l) {
++            const DfLayer& y = D.L[(size_t) l];
++            k_rms_ld<<<B, kThreads, 0, st>>>(dx_, N, y.attn_norm, dh_, N, N, D.eps);
++            dmm(y.attn_conv, dh_, ddyn, B);
++            k_df_conv<<<gBN, kThreads, 0, st>>>(dh_, ddyn, proj, y.attn_cbase, 0, dh2_, B, N, D.conv_g, D.conv_k);
++            dmm(y.wq, dh2_, dq_, B);
++            dmm(y.wk, dh2_, dk_, B);
++            dmm(y.wv, dh2_, dv_, B);
++            k_df_norm_rope<<<dim3(B, D.H), 128, 0, st>>>(dq_, N, y.q_norm, D.eps, pos, D.rope_base);
++            k_df_norm_rope<<<dim3(B, D.HKV), 128, 0, st>>>(dk_, KV, y.k_norm, D.eps, pos, D.rope_base);
++            k_df_attn<<<dim3(B, D.H), 128, 0, st>>>(dq_, dk_, dv_, df_kr[(size_t) l], df_vr[(size_t) l], y.sinks, D.H, D.HKV, B,
++                                                     pos, df_R, D.window, scale, dat);
++            dmm(y.wo, dat, dy_, B);
++            k_df_conv<<<gBN, kThreads, 0, st>>>(dy_, ddyn, proj, y.attn_cbase + (size_t) D.conv_k * N, 1, dy2_, B, N, D.conv_g,
++                                                D.conv_k);
++            k_add_norm<<<B, kThreads, 0, st>>>(dx_, dy2_, nullptr, y.ffn_norm, dh_, N, D.eps, false);
++            dmm(y.ffn_conv, dh_, ddyn, B);
++            k_df_conv<<<gBN, kThreads, 0, st>>>(dh_, ddyn, proj, y.ffn_cbase, 0, dh2_, B, N, D.conv_g, D.conv_k);
++            dmm(y.gate, dh2_, dg_, B);
++            dmm(y.up, dh2_, du_, B);
++            k_df_swiglu<<<grid1((int64_t) B * D.FF), kThreads, 0, st>>>(dg_, du_, (int64_t) B * D.FF);
++            dmm(y.down, dg_, dy_, B);
++            k_df_conv<<<gBN, kThreads, 0, st>>>(dy_, ddyn, proj, y.ffn_cbase + (size_t) D.conv_k * N, 1, dy2_, B, N, D.conv_g,
++                                                D.conv_k);
++            k_df_add<<<gBN, kThreads, 0, st>>>(dx_, dy2_, (int64_t) B * N);
++        }
++        k_rms_ld<<<B, kThreads, 0, st>>>(dx_, N, D.out_norm, dhout, N, N, D.eps);
++        dmm(m->head, dhout + N, dlog, S);   // the block's rows 1 .. B-1 (row 0 is the anchor token)
++        CK(cudaMemcpyAsync(h_dlog, dlog, (size_t) S * g.V * 4, cudaMemcpyDeviceToHost, st));
++        CK(cudaStreamSynchronize(st));
++        // the top-k candidates of each position (descending logit) and their features [lp, p, lp - lp_0, rank / (k-1), rank == 0]
++        for (int s = 0; s < S; ++s) {
++            const float* lg = h_dlog + (size_t) s * g.V;
++            int ci[8];
++            float cv[8];
++            int nc = 0;
++            float mx = -INFINITY;
++            for (int v = 0; v < g.V; ++v) {
++                const float a = lg[v];
++                mx = std::max(mx, a);
++                if (nc < tk || a > cv[nc - 1]) {
++                    int p = nc < tk ? nc++ : tk - 1;
++                    while (p > 0 && cv[p - 1] < a) { cv[p] = cv[p - 1]; ci[p] = ci[p - 1]; --p; }
++                    cv[p] = a;
++                    ci[p] = v;
++                }
++            }
++            double sum = 0;
++            for (int v = 0; v < g.V; ++v) sum += std::exp((double) (lg[v] - mx));
++            const double lz = (double) mx + std::log(sum);
++            for (int r = 0; r < tk; ++r) {
++                const int nd = s * tk + r;
++                const float lp = (float) ((double) cv[r] - lz), lp0 = (float) ((double) cv[0] - lz);
++                h_cand[nd] = ci[r];
++                float* f = h_feat + (size_t) nd * 5;
++                f[0] = lp;
++                f[1] = std::exp(lp);
++                f[2] = lp - lp0;
++                f[3] = tk == 1 ? 0.f : (float) r / (float) (tk - 1);
++                f[4] = r == 0 ? 1.f : 0.f;
++            }
++        }
++        CK(cudaMemcpyAsync(dcand, h_cand, (size_t) nodes * 4, cudaMemcpyHostToDevice, st));
++        CK(cudaMemcpyAsync(dfeat, h_feat, (size_t) nodes * 5 * 4, cudaMemcpyHostToDevice, st));
++        // ---- LiLiCorr
++        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, dcand, nodes, N, lc_emb, st);
++        dmm(D.token_proj, lc_emb, lc_tok, nodes);
++        bias(lc_tok, D.token_b, hid, nodes);
++        dmm(D.pass_proj, dhout + N, lc_pass, S);
++        bias(lc_pass, D.pass_b, hid, S);
++        k_lc_feat<<<nodes, kThreads, 0, st>>>(dfeat, D.fnorm_w, D.fnorm_b, D.f1_w, D.f1_b, lc_f0, hid);
++        f32mm(D.f3_w, lc_f0, lc_f, hid, hid, nodes);
++        bias(lc_f, D.f3_b, hid, nodes);
++        const unsigned gNH = grid1((int64_t) nodes * hid);
++        k_lc_combine<<<gNH, kThreads, 0, st>>>(lc_tok, lc_pass, lc_f, D.slot_e, D.rank_e, lc_x, hid, tk, nodes);
++        dmm(D.ctx_proj, df_anchor, lc_anc, 1);
++        bias(lc_anc, D.ctx_b, hid, 1);
++        for (const LcLayer& y : D.LL) {
++            k_rms_ld<<<nodes, kThreads, 0, st>>>(lc_x, hid, y.attn_norm, lc_a, hid, hid, D.eps);
++            f32mm(y.in_proj, lc_a, lc_qkv, hid, 3 * hid, nodes);
++            bias(lc_qkv, y.in_proj_b, 3 * hid, nodes);
++            k_lc_attn<<<dim3(nodes, D.heads), 128, 0, st>>>(lc_qkv, D.abias, nodes, hid, 128, scale, lc_ao);
++            dmm(y.out_proj, lc_ao, lc_t, nodes);
++            bias(lc_t, y.out_b, hid, nodes);
++            k_df_add<<<gNH, kThreads, 0, st>>>(lc_x, lc_t, (int64_t) nodes * hid);
++            k_rms_ld<<<nodes, kThreads, 0, st>>>(lc_x, hid, y.mlp_norm, lc_a, hid, hid, D.eps);
++            dmm(y.mlp0, lc_a, lc_m0, nodes);
++            bias(lc_m0, y.mlp0_b, D.mlp, nodes, 1);
++            dmm(y.mlp2, lc_m0, lc_t, nodes);
++            bias(lc_t, y.mlp2_b, hid, nodes);
++            k_df_add<<<gNH, kThreads, 0, st>>>(lc_x, lc_t, (int64_t) nodes * hid);
++        }
++        k_rms_ld<<<nodes, kThreads, 0, st>>>(lc_x, hid, D.out_norm_l, lc_a, hid, hid, D.eps);
++        k_rms_ld<<<1, kThreads, 0, st>>>(lc_anc, hid, D.anchor_norm, lc_ancn, hid, hid, D.eps);
++        k_lc_factor_in<<<gNH, kThreads, 0, st>>>(lc_a, lc_ancn, lc_fin, hid, nodes);
++        f32mm(D.fin_w, lc_fin, lc_fac, 3 * hid, hid, nodes);
++        bias(lc_fac, D.fin_b, hid, nodes, 1);
++        f32mm(D.out_w, lc_fac, lc_out, hid, D.fdim, nodes);
++        bias(lc_out, D.out_b, D.fdim, nodes);
++        k_lc_l2<<<nodes, kThreads, 0, st>>>(lc_out, D.fdim, D.vec_eps);
++        f32mm(D.in_w, lc_fac, lc_in, hid, D.fdim, nodes);
++        bias(lc_in, D.in_b, D.fdim, nodes);
++        k_lc_l2<<<nodes, kThreads, 0, st>>>(lc_in, D.fdim, D.vec_eps);
++        f32mm(D.aout_w, lc_ancn, lc_aout, hid, D.fdim, 1);
++        bias(lc_aout, D.aout_b, D.fdim, 1);
++        k_lc_l2<<<1, kThreads, 0, st>>>(lc_aout, D.fdim, D.vec_eps);
++        k_lc_scores<<<dim3(S, tk), kThreads, 0, st>>>(lc_in, lc_out, lc_aout, tk, D.fdim, D.logit_scale, lc_sc);
++        const size_t nsc = (size_t) tk + (size_t) (S - 1) * tk * tk;
++        CK(cudaMemcpyAsync(h_sc, lc_sc, nsc * 4, cudaMemcpyDeviceToHost, st));
++        CK(cudaStreamSynchronize(st));
++        // the greedy walk (common/speculative.cpp): slot 0 from the anchor, then from the predecessor's candidate
++        drafts.clear();
++        int pred = 0;
++        for (int s = 0; s < std::min(n, S); ++s) {
++            const float* sc = s == 0 ? h_sc : h_sc + tk + ((size_t) (s - 1) * tk + pred) * tk;
++            pred = (int) (std::max_element(sc, sc + tk) - sc);
++            drafts.push_back(h_cand[s * tk + pred]);
++        }
++    }
++    /// One DFlash step (greedy): `x_tok` is the next token (decided, not processed).  Returns the accepted count a;
++    /// picks[0 .. a] are the window's picks.
++    int dflash_step(int x_tok, std::vector<int32_t>& drafts, int32_t* picks) {
++        const int N = m->g.N;
++        const auto t0 = Clock::now();
++        df_draft(x_tok, df_n, drafts);
++        const auto t1 = Clock::now();
++        if (!warming) df_draft_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
++        const int D = (int) drafts.size(), T = D + 1;
++        hpin[16] = x_tok;
++        for (int d = 0; d < D; ++d) hpin[17 + d] = drafts[(size_t) d];
++        hpin[1] = (int32_t) pos;
++        CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
++        CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
++        forward(T, pos, T, true);
++        CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
++        CK(cudaStreamSynchronize(st));
++        int a = 0;
++        while (a < D && hpin[2 + a] == drafts[(size_t) a]) ++a;
++        for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
++        commit(a + 1);
++        CK(cudaMemcpyAsync(hlast, hmain + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
++        CK(cudaMemcpyAsync(df_anchor, df_g + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
++        const int64_t before = pos;
++        pos += a + 1;
++        if (!warming) {
++            df_offered += D;
++            df_accepted += a;
++            ++df_steps;
++            df_verify_ms += ms_since(t1);
++        }
++        if (before / adapt_every != pos / adapt_every) rebalance(adapt_swaps);
++        return a;
++    }
+ 
+     const Layer& moe_layer(int mi) const {
+         if (mi == m->n_moe) return m->mtp_moe;
+@@ -1329,6 +1862,7 @@
+             float* hout = last ? hmain : h;
+             // the prefetch: the next sublayer is a MoE block in the rows path -> guess its experts now, upload them while
+             // this sublayer runs
++            if (df) df_tap_layer(l, T);   // the drafter's context: the residual at this sublayer's input
+             const bool pfn = pf_cap > 0 && T <= hybrid_t && !last && L.kind != Kind::Moe &&
+                              m->layers[l + 1].kind == Kind::Moe;
+             if (pfn) prefetch_begin(m->layers[l + 1], T);
+@@ -1353,6 +1887,7 @@
+                 for (size_t l = 0; l < nl; ++l) std::fwrite(dump_buf.data() + (l * (size_t) T + t) * N, 4, (size_t) N, dump_f);
+         }
+         if (T > hybrid_t) xs.finish();
++        if (df) df_context(T, p0);
+         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+     }
+     void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
+@@ -1462,6 +1997,7 @@
+                 forward_mtp(T, pos, seeds, false);
+             }
+             CK(cudaMemcpyAsync(hlast, hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
++            if (df) CK(cudaMemcpyAsync(df_anchor, df_g + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+             pos += T;
+             CK(cudaStreamSynchronize(st));
+             on_chunk(i + T);
+@@ -1539,6 +2075,11 @@
+             int32_t picks[16];
+             spec_step(filler, fix, mtp_d, drafts, picks);
+         }
++        if (df) {
++            std::vector<int32_t> drafts;
++            int32_t picks[16];
++            dflash_step(filler, drafts, picks);
++        }
+         CK(cudaStreamSynchronize(st));
+         warming = false;
+         for (Hy& Hh : hy) std::fill(Hh.score.begin(), Hh.score.end(), 0.0);
+@@ -1729,10 +2270,61 @@
+     const bool have_prof = !profile.empty() && load_profile(profile, (int) all.size(), g.E, prof);
+     if (!profile.empty())
+         std::fprintf(stderr, "strata-nh: expert profile %s: %s\n", profile.c_str(), have_prof ? "loaded" : "not usable, slots start at 0 .. S-1");
++
++    // ---- per-layer profile-mass slot allocation (STRATA_NH_MASS_SLOTS=1 or --expert-profile present)
++    // Instead of a flat S_ for every layer, distribute the total budget proportionally to each layer's
++    // activation mass (sum of profile counts). High-entropy layers that route broadly get fewer slots;
++    // low-entropy layers with skewed routing get more and benefit more from caching.
++    // Falls back to uniform S_ when no profile or STRATA_NH_MASS_SLOTS=0.
++    const bool mass_slots = have_prof && std::getenv("STRATA_NH_MASS_SLOTS") != nullptr &&
++                            std::string(std::getenv("STRATA_NH_MASS_SLOTS")) != "0";
++    std::vector<int> layer_slots(all.size(), S_);
++    if (mass_slots) {
++        // compute total mass per layer (sum of activation counts)
++        std::vector<double> mass(all.size(), 0.0);
++        double total_mass = 0.0;
++        for (size_t mi = 0; mi < all.size(); ++mi) {
++            for (double v : prof[mi]) mass[mi] += v;
++            total_mass += mass[mi];
++        }
++        if (total_mass > 0.0) {
++            // inverse-mass weighting: layers with LESS total mass get MORE slots (their routing is more
++            // skewed/cacheable). Layers with maximum activation spread get minimum slots.
++            std::vector<double> inv_mass(all.size(), 0.0);
++            double inv_total = 0.0;
++            for (size_t mi = 0; mi < all.size(); ++mi) {
++                inv_mass[mi] = (mass[mi] > 0.0) ? (1.0 / mass[mi]) : 1.0;
++                inv_total += inv_mass[mi];
++            }
++            // two-pass: assign slots proportional to inv_mass, constrained by layer_e and total budget
++            const size_t total_slots_budget = (size_t) S_ * all.size();
++            size_t assigned = 0;
++            for (size_t mi = 0; mi < all.size(); ++mi) {
++                const Moe& M = *all[mi];
++                int sl = (int) std::round(inv_mass[mi] / inv_total * (double) total_slots_budget);
++                sl = std::max(1, std::min(sl, M.layer_e));
++                layer_slots[mi] = sl;
++                assigned += (size_t) sl * M.stride;
++            }
++            // clamp to VRAM budget: reduce proportionally if over budget
++            if (assigned > budget) {
++                const double scale = (double) budget / (double) assigned;
++                assigned = 0;
++                for (size_t mi = 0; mi < all.size(); ++mi) {
++                    const Moe& M = *all[mi];
++                    layer_slots[mi] = std::max(1, std::min((int) std::floor(layer_slots[mi] * scale), M.layer_e));
++                    assigned += (size_t) layer_slots[mi] * M.stride;
++                }
++            }
++            std::fprintf(stderr, "strata-nh: profile-mass slot allocation: total budget %zu MiB, assigned %zu MiB\n",
++                         budget >> 20, assigned >> 20);
++        }
++    }
++
+     E.hy.resize(all.size());
+     for (size_t mi = 0; mi < all.size(); ++mi) {
+         Moe& M = *all[mi];
+-        const int Sl = std::min(S_, M.layer_e);
++        const int Sl = mass_slots ? layer_slots[mi] : std::min(S_, M.layer_e);
+         M.n_slots = Sl;
+         used += (size_t) Sl * M.stride;
+         CK(cudaMalloc(&M.slots, M.stride * (size_t) std::max(Sl, 1) + kTail));
+@@ -2055,7 +2647,7 @@
+         const auto d0 = Clock::now();
+         long long produced = 0, offered = 0, accepted = 0;
+         const char* finish = "length";
+-        const bool spec = E.mtp_d > 0 && !smp.needs_logits();
++        const bool spec = (E.mtp_d > 0 || E.df) && !smp.needs_logits();
+         std::vector<int32_t> fix, drafts;
+         int32_t picks[16];
+         int nx = smp.needs_logits() ? -1 : E.greedy();
+@@ -2076,9 +2668,9 @@
+                 return true;
+             };
+             if (!emit(nx)) break;
+-            if (spec && E.pos + E.mtp_d + 1 <= E.ctx) {
+-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
+-                offered += E.mtp_d;
++            if (spec && E.pos + (E.df ? E.df->block : E.mtp_d + 1) <= E.ctx) {
++                const int a = E.df ? E.dflash_step(nx, drafts, picks) : E.spec_step(nx, fix, E.mtp_d, drafts, picks);
++                offered += E.df ? (long long) drafts.size() : E.mtp_d;
+                 accepted += a;
+                 live.push_back(nx);
+                 fix.assign(drafts.begin(), drafts.begin() + a);
+@@ -2117,7 +2709,8 @@
+     int expert_slots = 0, ring = 64, reserve_mib = 1024, pcie_max = 48, prefetch = 0;
+     float pcie_frac = 0.f;
+     bool arena = true;
+-    std::string profile, profile_save;
++    std::string profile, profile_save, dflash_path, tokens_file;
++    int dflash_n = 7;
+     int adapt_every = 32, adapt_swaps = 8;
+     double expert_vram = -1.0;
+     bool warm = true, serve_mode = false, pin = false;
+@@ -2149,6 +2742,9 @@
+             else std::fprintf(stderr, "strata-nh: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N drafts)\n",
+                               v.c_str());
+         }
++        else if (a == "--dflash") dflash_path = next();
++        else if (a == "--dflash-n") dflash_n = std::atoi(next().c_str());
++        else if (a == "--tokens-file") tokens_file = next();
+         else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());
+         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
+         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+@@ -2175,6 +2771,7 @@
+                          "       [--expert-slots N] [--hybrid-rows 64] [--cpu-threads N] [--stream-ring 64] [--pin-experts]\n"
+                          "       [--vram-reserve-mib 1024] [--pcie-frac 0] [--pcie-max 48] [--prefetch 0] [--no-arena]\n"
+                          "       [--expert-profile F] [--expert-profile-save F] [--adapt-every 32] [--adapt-swaps 8]\n"
++                         "       [--dflash DRAFTER.gguf] [--dflash-n 7] [--tokens-file F (ids; the bench's prompt)]\n"
+                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] [--dump-layers F] |\n"
+                          "        --bench-pp N --bench-tg N)\n");
+             return 2;
+@@ -2195,6 +2792,20 @@
+         std::fprintf(stderr, "strata-nh: %s\n", e.what());
+         return 1;
+     }
++    Dflash drafter;
++    if (!dflash_path.empty()) {
++        if (mtp_d > 0) { std::fprintf(stderr, "strata-nh: --dflash and --mtp are exclusive\n"); return 2; }
++        try {
++            if (!load_dflash(dflash_path, m, drafter, err)) { std::fprintf(stderr, "strata-nh: %s\n", err.c_str()); return 1; }
++        } catch (const std::exception& e) {
++            std::fprintf(stderr, "strata-nh: --dflash: %s\n", e.what());
++            return 1;
++        }
++        if (dflash_n < 1 || dflash_n > drafter.block - 1) {
++            std::fprintf(stderr, "strata-nh: --dflash-n takes 1 .. %d\n", drafter.block - 1);
++            return 2;
++        }
++    }
+     Engine E;
+     E.hybrid_t = std::max(1, std::min(hybrid_rows, chunk));
+     E.pcie_frac = std::max(0.f, std::min(1.f, pcie_frac));
+@@ -2205,6 +2816,11 @@
+     E.adapt_swaps = adapt_swaps;
+     (void) pin;
+     E.init(m, ctx, chunk);
++    if (!dflash_path.empty()) {
++        E.df = &drafter;
++        E.df_n = dflash_n;
++        E.init_dflash();
++    }
+     if (!place_experts(m, E, expert_vram, cpu_threads, expert_slots, ring, arena, reserve_mib, profile, err)) {
+         std::fprintf(stderr, "strata-nh: %s\n", err.c_str());
+         return 1;
+@@ -2214,6 +2830,12 @@
+         ~Report() {
+             const long long n = E.hy_cpu + E.hy_gpu + E.tr_pcie + E.tr_pf_hit;
+             auto pc = [&](long long v) { return n ? 100.0 * v / n : 0.0; };
++            if (E.df && E.df_steps > 0)
++                std::fprintf(stderr, "strata-nh: DFlash: %lld steps, %lld of %lld drafts accepted (%.1f%%, %.2f tokens a step); "
++                             "draft %.1f ms a step, verify %.1f ms a step; drafter VRAM %.2f GiB\n", E.df_steps, E.df_accepted,
++                             E.df_offered, 100.0 * E.df_accepted / std::max(1LL, E.df_offered),
++                             1.0 + (double) E.df_accepted / E.df_steps, E.df_draft_ms / E.df_steps, E.df_verify_ms / E.df_steps,
++                             (double) E.df_vram / (1 << 30));
+             std::fprintf(stderr, "strata-nh: row entries %lld: resident %.1f%%, prefetched %.1f%% (%lld experts sent), PCIe share "
+                          "%.1f%%, CPU %.1f%% (%.0f ms; route wait %.0f ms); %lld experts streamed, %lld slot replacements\n", n,
+                          pc(E.hy_gpu), pc(E.tr_pf_hit), E.tr_pf_sent, pc(E.tr_pcie), pc(E.hy_cpu), E.hy_cpu_ms,
+@@ -2231,6 +2853,16 @@
+         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
+         std::mt19937 rng(1234);
+         for (auto& t : toks) t = (int32_t) (1000 + rng() % 100000u);
++        if (!tokens_file.empty()) {   // a real prompt: the file's ids, repeated / cut to bench_pp
++            std::ifstream f(tokens_file);
++            const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++            std::string flat = all;
++            for (char& c : flat) if (c == '\n' || c == '[' || c == ']' || c == '\r') c = ' ';
++            const std::vector<int32_t> ids = parse_ids(flat.c_str());
++            if (ids.empty()) { std::fprintf(stderr, "strata-nh: --tokens-file %s has no ids\n", tokens_file.c_str()); return 2; }
++            for (size_t i = 0; i < toks.size(); ++i) toks[i] = ids[i % ids.size()];
++            std::fprintf(stderr, "strata-nh: bench prompt: %zu ids from %s\n", ids.size(), tokens_file.c_str());
++        }
+         for (int rep = 0; rep < 2; ++rep) {
+             E.reset();
+             const auto t0 = Clock::now();
+@@ -2239,14 +2871,31 @@
+             const double pp_ms = ms_since(t0);
+             const auto t1 = Clock::now();
+             int nx = E.greedy();
+-            for (int i = 0; i < bench_tg; ++i) {
+-                const int32_t one = nx;
+-                E.process(&one, 1, [](int64_t) {});
+-                nx = E.greedy();
++            std::vector<int32_t> gen;
++            if (E.df) {
++                std::vector<int32_t> drafts;
++                int32_t picks[16];
++                while ((int) gen.size() < bench_tg) {
++                    gen.push_back(nx);
++                    const int a = E.dflash_step(nx, drafts, picks);
++                    for (int i = 0; i < a; ++i) gen.push_back(drafts[(size_t) i]);
++                    nx = picks[a];
++                }
++            } else {
++                for (int i = 0; i < bench_tg; ++i) {
++                    gen.push_back(nx);
++                    const int32_t one = nx;
++                    E.process(&one, 1, [](int64_t) {});
++                    nx = E.greedy();
++                }
+             }
+             const double tg_ms = ms_since(t1);
++            const int n_tg = (int) gen.size();
++            std::printf("bench %d gen:", rep);
++            for (int t : gen) std::printf(" %d", t);
++            std::printf("\n");
+             std::printf("bench %d: pp%d %.1f tok/s, tg%d %.2f tok/s\n", rep, (int) toks.size(),
+-                        (double) toks.size() / (pp_ms / 1000.0), bench_tg, bench_tg > 0 ? (double) bench_tg / (tg_ms / 1000.0) : 0.0);
++                        (double) toks.size() / (pp_ms / 1000.0), n_tg, n_tg > 0 ? (double) n_tg / (tg_ms / 1000.0) : 0.0);
+             std::fflush(stdout);
+         }
+         return 0;
+@@ -2262,6 +2911,27 @@
+     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
+     const double pp_ms = ms_since(t0);
+     const auto t1 = Clock::now();
++    if (E.df && forced.empty() && !ff) {
++        std::vector<int32_t> drafts;
++        int32_t picks[16];
++        int nx = E.greedy();
++        while ((int) gen.size() < n_gen) {
++            gen.push_back(nx);
++            if ((int) gen.size() >= n_gen) break;
++            const int a = E.dflash_step(nx, drafts, picks);
++            for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
++            nx = picks[a];
++        }
++        gen.resize((size_t) n_gen);
++        std::printf("gen:");
++        for (int t : gen) std::printf(" %d", t);
++        std::printf("\n");
++        std::fprintf(stderr, "strata-nh: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.2f tok/s), DFlash %d drafts: "
++                     "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), ms_since(t1),
++                     gen.size() / (ms_since(t1) / 1000.0), E.df_n, E.df_accepted, E.df_offered,
++                     E.df_offered ? 100.0 * E.df_accepted / E.df_offered : 0.0);
++        return 0;
++    }
+     if (E.mtp_d > 0 && forced.empty() && !ff) {
+         long long offered = 0, accepted = 0;
+         std::vector<int32_t> fix, drafts;
+--- a/src/nemotron_h/nh_dflash.cuh
++++ b/src/nemotron_h/nh_dflash.cuh
+@@ -0,0 +1,253 @@
++// src/nemotron_h/nh_dflash.cuh - the kernels of the DFlash + LiLiCorr drafter (Nemotron 3.5 Bolt's
++// dflash-*.gguf, GGUF architecture `dflash` with `lilicorr.*`).  The formulas are upstream llama.cpp's
++// (src/models/dflash.cpp: build_dflash2_conv, the non-causal SWA decoder with attention sinks, build_lilicorr_scores;
++// common/speculative.cpp: the greedy walk over the candidate lattice).  Included by nh_engine.cu only.
++#pragma once
++
++#include "nh_kernels.cuh"
++
++namespace nh {
++
++constexpr int kDfMaxKeys = 1024 + 16;   // a draft query's keys: the sliding window's context + the block
++
++__global__ void k_df_add(float* x, const float* a, int64_t n) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) x[i] += a[i];
++}
++
++/// x[t][i] = act(x[t][i] + b[i]); act 0: none, 1: SiLU
++__global__ void k_df_bias_act(float* x, const float* b, int n, int64_t total, int act) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= total) return;
++    float v = x[i] + (b ? b[i % n] : 0.f);
++    if (act == 1) v = v / (1.f + __expf(-v));
++    x[i] = v;
++}
++
++/// g = silu(g) * u
++__global__ void k_df_swiglu(float* g, const float* u, int64_t n) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    const float v = g[i];
++    g[i] = v / (1.f + __expf(-v)) * u[i];
++}
++
++/// The grouped dynamic convolution over a block's rows (build_dflash2_conv, one side):
++/// out[t][c] = sum_{tap < K, t - tap >= 0} (base[tap][c] + dyn[t][side][tap][c / group]) * in[t - tap][c]
++/// base: the side's [K][H] plane; dyn rows [2][K][H / group] (ld dyn_ld).
++__global__ void k_df_conv(const float* in, const float* dyn, int dyn_ld, const float* base, int side, float* out, int rows,
++                          int H, int group, int K) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= (int64_t) rows * H) return;
++    const int t = (int) (i / H), c = (int) (i % H);
++    const int groups = H / group;
++    float acc = 0.f;
++    for (int tap = 0; tap < K; ++tap) {
++        if (t - tap < 0) break;
++        const float w = base[(size_t) tap * H + c] + dyn[(size_t) t * dyn_ld + (size_t) side * K * groups + tap * groups + c / group];
++        acc = fmaf(w, in[(size_t) (t - tap) * H + c], acc);
++    }
++    out[i] = acc;
++}
++
++/// Per (row, head): RMS norm over the 128 dims times w, then NeoX rope at pos0 + row (theta = base^(-2i/128)).
++/// grid (rows, heads), 128 threads.  In place on x [rows][ld] (head h at h * 128).
++__global__ void k_df_norm_rope(float* x, int ld, const float* w, float eps, int64_t pos0, float base) {
++    __shared__ float sh[128];
++    __shared__ float v[128];
++    float* r = x + (size_t) blockIdx.x * ld + (size_t) blockIdx.y * 128;
++    const int i = threadIdx.x;
++    const float a = r[i];
++    sh[i] = a * a;
++    __syncthreads();
++    for (int s = 64; s > 0; s >>= 1) {
++        if (i < s) sh[i] += sh[i + s];
++        __syncthreads();
++    }
++    const float rr = rsqrtf(sh[0] / 128.f + eps);
++    v[i] = a * rr * w[i];
++    __syncthreads();
++    const int j = i & 63;
++    const double p = (double) (pos0 + blockIdx.x);
++    const double ang = p * pow((double) base, -(double) (2 * j) / 128.0);
++    const float c = (float) cos(ang), s = (float) sin(ang);
++    // NeoX: pairs (j, j + 64)
++    r[i] = i < 64 ? v[j] * c - v[j + 64] * s : v[j] * s + v[j + 64] * c;
++}
++
++/// The context update: K (already normed + roped) and V rows [rows][HKV * 128] into the ring cells (pos0 + row) % R,
++/// FP16, [cell][HKV][128].  grid (rows, HKV), 128 threads.
++__global__ void k_df_ring_store(const float* k, const float* v, __half* kr, __half* vr, int HKV, int64_t pos0, int R) {
++    const int row = blockIdx.x, hh = blockIdx.y, i = threadIdx.x;
++    const size_t cell = (size_t) ((pos0 + row) % R);
++    const size_t src = (size_t) row * HKV * 128 + (size_t) hh * 128 + i;
++    const size_t dst = (cell * HKV + hh) * 128 + i;
++    kr[dst] = __float2half(k[src]);
++    vr[dst] = __float2half(v[src]);
++}
++
++/// The draft block's attention (non-causal inside the block, sliding window over the context, attention sinks):
++/// query row r (position s + r) of head h sees the context cells at positions [max(0, s + r - (W - 1)), s) from the
++/// ring and all `nb` block rows.  grid (nb, H), 128 threads.  q [nb][H*128], kb/vb [nb][HKV*128], out [nb][H*128].
++__global__ void __launch_bounds__(128) k_df_attn(const float* q, const float* kb, const float* vb, const __half* kr,
++                                                 const __half* vr, const float* sinks, int H, int HKV, int nb, int64_t s,
++                                                 int R, int W, float scale, float* out) {
++    __shared__ float qs[128];
++    __shared__ float sc[kDfMaxKeys];
++    __shared__ float red[128];
++    const int r = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
++    const int kvh = h / (H / HKV);
++    qs[tid] = q[(size_t) r * H * 128 + (size_t) h * 128 + tid];
++    const int64_t lo = s + r - (W - 1) > 0 ? s + r - (W - 1) : 0;
++    const int nctx = (int) (s - lo);
++    const int nk = nctx + nb;
++    __syncthreads();
++    for (int k = tid; k < nk; k += 128) {
++        float d = 0.f;
++        if (k < nctx) {
++            const size_t cell = (size_t) ((lo + k) % R);
++            const __half* kk = kr + (cell * HKV + kvh) * 128;
++            for (int i = 0; i < 128; ++i) d = fmaf(qs[i], __half2float(kk[i]), d);
++        } else {
++            const float* kk = kb + (size_t) (k - nctx) * HKV * 128 + (size_t) kvh * 128;
++            for (int i = 0; i < 128; ++i) d = fmaf(qs[i], kk[i], d);
++        }
++        sc[k] = d * scale;
++    }
++    __syncthreads();
++    float mx = sinks ? sinks[h] : -INFINITY;
++    for (int k = tid; k < nk; k += 128) mx = fmaxf(mx, sc[k]);
++    red[tid] = mx;
++    __syncthreads();
++    for (int st = 64; st > 0; st >>= 1) {
++        if (tid < st) red[tid] = fmaxf(red[tid], red[tid + st]);
++        __syncthreads();
++    }
++    mx = red[0];
++    __syncthreads();
++    float sum = 0.f;
++    for (int k = tid; k < nk; k += 128) {
++        const float e = __expf(sc[k] - mx);
++        sc[k] = e;
++        sum += e;
++    }
++    red[tid] = sum;
++    __syncthreads();
++    for (int st = 64; st > 0; st >>= 1) {
++        if (tid < st) red[tid] += red[tid + st];
++        __syncthreads();
++    }
++    const float tot = red[0] + (sinks ? __expf(sinks[h] - mx) : 0.f);
++    float acc = 0.f;
++    for (int k = 0; k < nk; ++k) {
++        float vv;
++        if (k < nctx) vv = __half2float(vr[(((size_t) ((lo + k) % R)) * HKV + kvh) * 128 + tid]);
++        else vv = vb[(size_t) (k - nctx) * HKV * 128 + (size_t) kvh * 128 + tid];
++        acc = fmaf(sc[k], vv, acc);
++    }
++    out[(size_t) r * H * 128 + (size_t) h * 128 + tid] = acc / tot;
++}
++
++// ---------------------------------------------------------------------------------------------- LiLiCorr
++/// The candidate features of each node: LayerNorm (eps 1e-5) of its 5 features with weight/bias, then
++/// SiLU(mlp_1 x + b1) [5 -> hidden].  grid nodes, 256 threads.
++__global__ void k_lc_feat(const float* feat, const float* nw, const float* nb, const float* w1, const float* b1, float* out,
++                          int hidden) {
++    const int n = blockIdx.x;
++    float f[5];
++    float mean = 0.f;
++    for (int i = 0; i < 5; ++i) { f[i] = feat[n * 5 + i]; mean += f[i]; }
++    mean /= 5.f;
++    float var = 0.f;
++    for (int i = 0; i < 5; ++i) var += (f[i] - mean) * (f[i] - mean);
++    const float rs = rsqrtf(var / 5.f + 1e-5f);
++    for (int i = 0; i < 5; ++i) f[i] = (f[i] - mean) * rs * nw[i] + nb[i];
++    for (int o = threadIdx.x; o < hidden; o += blockDim.x) {
++        float v = b1[o];
++        for (int i = 0; i < 5; ++i) v = fmaf(w1[(size_t) o * 5 + i], f[i], v);
++        out[(size_t) n * hidden + o] = v / (1.f + __expf(-v));
++    }
++}
++
++/// x[node] = tok[node] + pass[slot] + feat[node] + slot_emb[slot] + rank_emb[rank] (node = slot * topk + rank)
++__global__ void k_lc_combine(const float* tok, const float* pass, const float* feat, const float* slot_e, const float* rank_e,
++                             float* x, int hidden, int topk, int nodes) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= (int64_t) nodes * hidden) return;
++    const int n = (int) (i / hidden), c = (int) (i % hidden), s = n / topk, r = n % topk;
++    x[i] = tok[i] + pass[(size_t) s * hidden + c] + feat[i] + slot_e[(size_t) s * hidden + c] + rank_e[(size_t) r * hidden + c];
++}
++
++/// The head's attention over all nodes (no mask but the learned bias[h][q][k]); qkv rows [nodes][3 * hidden]
++/// (q | k | v, head h at h * hd).  grid (nodes, heads), hd threads (128).
++__global__ void k_lc_attn(const float* qkv, const float* bias, int nodes, int hidden, int hd, float scale, float* out) {
++    __shared__ float qs[128];
++    __shared__ float sc[64];
++    const int qn = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, H = gridDim.y;
++    const size_t ld = (size_t) 3 * hidden;
++    qs[tid] = qkv[(size_t) qn * ld + (size_t) h * hd + tid];
++    __syncthreads();
++    if (tid < nodes) {
++        const float* kk = qkv + (size_t) tid * ld + hidden + (size_t) h * hd;
++        float d = 0.f;
++        for (int i = 0; i < hd; ++i) d = fmaf(qs[i], kk[i], d);
++        sc[tid] = d * scale + bias[((size_t) h * nodes + qn) * nodes + tid];
++    }
++    __syncthreads();
++    if (tid == 0) {
++        float mx = -INFINITY;
++        for (int k = 0; k < nodes; ++k) mx = fmaxf(mx, sc[k]);
++        float s = 0.f;
++        for (int k = 0; k < nodes; ++k) { sc[k] = __expf(sc[k] - mx); s += sc[k]; }
++        for (int k = 0; k < nodes; ++k) sc[k] /= s;
++    }
++    __syncthreads();
++    float acc = 0.f;
++    for (int k = 0; k < nodes; ++k) acc = fmaf(sc[k], qkv[(size_t) k * ld + 2 * hidden + (size_t) h * hd + tid], acc);
++    out[(size_t) qn * hidden + (size_t) h * hd + tid] = acc;
++    (void) H;
++}
++
++/// factor_in[node] = [x | a | x * a] (a: the one anchor row)
++__global__ void k_lc_factor_in(const float* x, const float* a, float* out, int hidden, int nodes) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= (int64_t) nodes * hidden) return;
++    const int n = (int) (i / hidden), c = (int) (i % hidden);
++    const float xv = x[i], av = a[c];
++    float* o = out + (size_t) n * 3 * hidden;
++    o[c] = xv;
++    o[hidden + c] = av;
++    o[2 * hidden + c] = xv * av;
++}
++
++/// rows x [rows][n] /= max(||x||, eps) (ggml_l2_norm); one block of 256 per row
++__global__ void k_lc_l2(float* x, int n, float eps) {
++    __shared__ float sh[kThreads];
++    float* r = x + (size_t) blockIdx.x * n;
++    float s = 0.f;
++    for (int i = threadIdx.x; i < n; i += blockDim.x) s += r[i] * r[i];
++    s = block_sum<kThreads>(s, sh);
++    const float sc = 1.f / fmaxf(sqrtf(s), eps);
++    for (int i = threadIdx.x; i < n; i += blockDim.x) r[i] *= sc;
++}
++
++/// The lattice scores: out[0 .. topk) = ls * in[slot 0][j] . anchor_out; then for slots s = 1 .. slots-1 the topk x topk
++/// block [p][j] = ls * in[s][j] . out_[s-1][p].  One block of 256 per (slot, p) pair (slot 0: p = 0 only), warp per j.
++__global__ void k_lc_scores(const float* in, const float* outv, const float* anc, int topk, int fd, float ls, float* scores) {
++    const int s = blockIdx.x, p = blockIdx.y;
++    if (s == 0 && p > 0) return;
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++    for (int j = warp; j < topk; j += blockDim.x / 32) {
++        const float* a = in + ((size_t) s * topk + j) * fd;
++        const float* b = s == 0 ? anc : outv + ((size_t) (s - 1) * topk + p) * fd;
++        float d = 0.f;
++        for (int i = lane; i < fd; i += 32) d = fmaf(a[i], b[i], d);
++        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
++        if (lane == 0) {
++            if (s == 0) scores[j] = ls * d;
++            else scores[topk + ((size_t) (s - 1) * topk + p) * topk + j] = ls * d;
++        }
++    }
++}
++
++}  // namespace nh

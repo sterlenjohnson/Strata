@@ -1,0 +1,464 @@
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index 33193931..d0c731e2 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -768,11 +768,13 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
+ #else
+ #define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145)
+ #endif
+-// Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
++// Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them.
++// IQ2_XXS (16) downs: Nemotron 3.5 Bolt's 24GB QAT file; IQ3_XXS (18) / IQ3_S (21) / Q4_K (12) downs: Bolt's
++// UD-Q3_K_XL (FF 1536-2560, whole 256-blocks per row). Their Fmt<> dots are the up rows' own.
+ #ifdef STRATA_Q6K_EXPERTS
+-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146)
++#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(16) X(18) X(21) X(12)
+ #else
+-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146)
++#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(16) X(18) X(21) X(12)
+ #endif
+ #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146)
+ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
+diff --git a/src/nemotron_h/nh_engine.cu b/src/nemotron_h/nh_engine.cu
+index 42a973b9..e161e13e 100644
+--- a/src/nemotron_h/nh_engine.cu
++++ b/src/nemotron_h/nh_engine.cu
+@@ -108,6 +108,9 @@ struct Moe {
+     strata::nemotron_h::CpuFmt fmt;
+     uint8_t* slots = nullptr;                          // n_slots blobs, `stride` apart
+     int n_slots = 0;
++    // per-layer geometry (Bolt varies FF/E across MoE layers; Super-VL is uniform)
++    int layer_ff = 0;      // expert FF width for this layer
++    int layer_e = 0;       // expert count for this layer
+ };
+ 
+ struct Layer {
+@@ -201,6 +204,57 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
+ 
+ const strata::MetaValue* meta(const strata::GgufModel& gm, const std::string& key) { return gm.meta().get(key); }
+ 
++// ---- NVFP4 -> Q8_0 at load (the native MMVQ has no NVFP4 path).  Bolt's 24GB QAT file stores the Mamba in/out
++// projections as NVFP4 (64-value blocks: four UE4M3 scales of 16 values, E2M1 codes) with a per-tensor F32 `.scale`
++// that llama.cpp multiplies into the matmul's output (build_lora_mm's w_s).  Each 32-value Q8_0 block takes the exact
++// dequantized values (times that scale) rounded to int8 against the block's max: the usual Q8_0 error, ~2x the
++// bytes of NVFP4 (8.5 vs 4.5 bits a weight).
++constexpr int kTypeNvfp4 = 40, kTypeQ8_0 = 8;
++float ue4m3_to_f32(uint8_t x) {   // ggml_ue4m3_to_fp32, including its 0.5
++    if (x == 0 || x == 0x7F) return 0.f;
++    const int e = (x >> 3) & 0xF, mt = x & 0x7;
++    const float raw = e == 0 ? std::ldexp((float) mt, -9) : std::ldexp(1.f + (float) mt / 8.f, e - 7);
++    return raw * 0.5f;
++}
++std::vector<uint8_t> nvfp4_to_q8_0(const uint8_t* src, int64_t n_in, int64_t n_out, float scale2) {
++    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};   // kvalues_mxfp4
++    const int64_t nb4 = n_in / 64, nb8 = n_in / 32;
++    std::vector<uint8_t> out((size_t) (n_out * nb8 * 34));
++    auto rows = [&](int64_t r0, int64_t r1) {
++        float v[64];
++        for (int64_t r = r0; r < r1; ++r) {
++            const uint8_t* rb = src + (size_t) (r * nb4 * 36);
++            uint8_t* ob = out.data() + (size_t) (r * nb8 * 34);
++            for (int64_t b = 0; b < nb4; ++b) {
++                const uint8_t* blk = rb + b * 36;   // d[4], qs[32]
++                for (int s = 0; s < 4; ++s) {
++                    const float d = ue4m3_to_f32(blk[s]) * scale2;
++                    for (int j = 0; j < 8; ++j) {
++                        const uint8_t q = blk[4 + s * 8 + j];
++                        v[s * 16 + j] = kv[q & 0x0F] * d;
++                        v[s * 16 + j + 8] = kv[q >> 4] * d;
++                    }
++                }
++                for (int h = 0; h < 2; ++h) {
++                    const float* x = v + 32 * h;
++                    float amax = 0.f;
++                    for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
++                    const float dq = amax / 127.f, id = dq != 0.f ? 1.f / dq : 0.f;
++                    uint8_t* q8 = ob + (size_t) ((2 * b + h) * 34);
++                    const __half hd = __float2half(dq);
++                    std::memcpy(q8, &hd, 2);
++                    for (int i = 0; i < 32; ++i) q8[2 + i] = (uint8_t) (int8_t) std::lrintf(x[i] * id);
++                }
++            }
++        }
++    };
++    const int nt = (int) std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
++    std::vector<std::thread> ts;
++    for (int t = 0; t < nt; ++t) ts.emplace_back(rows, n_out * t / nt, n_out * (t + 1) / nt);
++    for (auto& t : ts) t.join();
++    return out;
++}
++
+ bool load(const std::string& path, Model& m, std::string& err) {
+     const auto t0 = Clock::now();
+     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+@@ -215,6 +269,23 @@ bool load(const std::string& path, Model& m, std::string& err) {
+         const strata::MetaValue* v = meta(gm, p + k);
+         return v ? v->num() : dflt;
+     };
++    // A key that is a scalar (Super-VL) or a per-sublayer array (Bolt: expert_used_count, expert_feed_forward_length
++    // are arrays of 88 with 0 on the non-MoE sublayers).  Returns the one non-zero value; `mixed` is set when the
++    // array's non-zero entries differ.  The reader keeps only an array's first 64 items, so the per-layer widths are
++    // taken from the tensors below, never from these arrays.
++    auto uniform_num = [&](const std::string& k, double dflt, bool& mixed) -> int {
++        mixed = false;
++        const strata::MetaValue* v = meta(gm, p + k);
++        if (!v) return (int) dflt;
++        if (v->type != strata::MetaType::ARRAY) return (int) v->num();
++        int val = 0;
++        for (const auto& it : v->items) {
++            if (!it.is_num() || it.num() == 0) continue;
++            if (val == 0) val = (int) it.num();
++            else if ((int) it.num() != val) mixed = true;
++        }
++        return val ? val : (int) dflt;
++    };
+     Geo& g = m.g;
+     g.n_all = (int) num("block_count", 0);
+     const int nextn = (int) num("nextn_predict_layers", 0);
+@@ -223,9 +294,16 @@ bool load(const std::string& path, Model& m, std::string& err) {
+     g.V = (int) num("vocab_size", 0);
+     g.H = (int) num("attention.head_count", 0);
+     g.E = (int) num("expert_count", 0);
+-    g.top_k = (int) num("expert_used_count", 0);
+-    g.FF = (int) num("expert_feed_forward_length", 0);
+-    g.FS = (int) num("expert_shared_feed_forward_length", 0);
++    bool mixed_k = false, mixed_ff = false, mixed_fs = false;
++    g.top_k = uniform_num("expert_used_count", 0, mixed_k);
++    g.FF = uniform_num("expert_feed_forward_length", 0, mixed_ff);   // a first guess: the max over the tensors below
++    g.FS = uniform_num("expert_shared_feed_forward_length", 0, mixed_fs);
++    if (mixed_k || mixed_fs) {
++        // the router's top-k and the shared expert's width are one value in every buffer and kernel of this driver
++        err = mixed_k ? "expert_used_count differs between MoE layers, which this driver does not take (one top-k)"
++                      : "expert_shared_feed_forward_length differs between MoE layers, which this driver does not take";
++        return false;
++    }
+     g.LAT = (int) num("moe_latent_size", 0);
+     g.w_norm = num("expert_weights_norm", 1) != 0;
+     g.w_scale = (float) num("expert_weights_scale", 1.0);
+@@ -252,8 +330,9 @@ bool load(const std::string& path, Model& m, std::string& err) {
+     // a sublayer's kind from its tensors (the per-layer arrays head_count_kv / feed_forward_length say the same, but the
+     // reader keeps only an array's first 64 entries: there are 88 sublayers)
+     auto has = [&](int64_t l, const char* s) { return gm.find("blk." + std::to_string(l) + "." + s) != nullptr; };
+-    uint64_t bytes = 0;
+-    auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
++    uint64_t bytes = 0, nvfp4_bytes = 0;
++    int nvfp4_mats = 0;
++    auto find =[&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
+         const strata::TensorInfo* t = gm.find(name, &s);
+         if (!t) {
+             std::fprintf(stderr, "strata-nh: missing %s\n", name.c_str());
+@@ -274,6 +353,41 @@ bool load(const std::string& path, Model& m, std::string& err) {
+         w.type = (int) t->type;
+         w.n_in = (int) t->shape[0];
+         w.n_out = (int) t->shape[1];
++        // a per-tensor `.scale` (NVFP4's second-level scale) is folded into the weights; on any other type it would
++        // be silently dropped, so it is refused
++        const std::string base = name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0
++                                     ? name.substr(0, name.size() - 7) : name;
++        size_t ss = 0;
++        const strata::TensorInfo* ts = gm.find(base + ".scale", &ss);
++        float scale2 = 1.f;
++        if (ts) {
++            if (ts->elements() != 1 || ts->type != 0) {
++                std::fprintf(stderr, "strata-nh: %s.scale is not one F32 value\n", base.c_str());
++                std::exit(1);
++            }
++            std::memcpy(&scale2, gm.shard(ss).tensor_data(*ts), 4);
++            if (w.type != kTypeNvfp4) {
++                std::fprintf(stderr, "strata-nh: %s has a .scale on a %s matrix, which this driver does not apply\n",
++                             name.c_str(), t->type_name());
++                std::exit(1);
++            }
++        }
++        if (w.type == kTypeNvfp4) {
++            if (w.n_in % 64) {
++                std::fprintf(stderr, "strata-nh: %s is NVFP4 with a row of %d (not whole 64-blocks)\n", name.c_str(), w.n_in);
++                std::exit(1);
++            }
++            const std::vector<uint8_t> q = nvfp4_to_q8_0(gm.shard(s).tensor_data(*t), w.n_in, w.n_out, scale2);
++            uint8_t* d = nullptr;
++            CK(cudaMalloc(&d, q.size()));
++            CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
++            bytes += q.size();
++            ++nvfp4_mats;
++            nvfp4_bytes += q.size();
++            w.type = kTypeQ8_0;
++            w.d = d;
++            return w;
++        }
+         if (!K::native_mmvq_supported(w.type)) {
+             std::fprintf(stderr, "strata-nh: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
+             std::exit(1);
+@@ -288,7 +402,7 @@ bool load(const std::string& path, Model& m, std::string& err) {
+     };
+     auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
+     auto load_moe = [&](int64_t l, Moe& y) -> bool {
+-        y.router = f32(L(l, "ffn_gate_inp.weight"));
++        y.router = f32(L(l, "ffn_gate_inp.weight"));   // shapes checked against the experts' below
+         y.bias = f32(L(l, "exp_probs_b.bias"));
+         y.lat_down = mat(L(l, "ffn_latent_down.weight"));
+         y.lat_up = mat(L(l, "ffn_latent_up.weight"));
+@@ -297,23 +411,41 @@ bool load(const std::string& path, Model& m, std::string& err) {
+         size_t su = 0, sd = 0;
+         const strata::TensorInfo* tu = find(L(l, "ffn_up_exps.weight"), su);
+         const strata::TensorInfo* td = find(L(l, "ffn_down_exps.weight"), sd);
+-        if ((int) tu->shape[0] != g.LAT || (int) tu->shape[1] != g.FF || (int) td->shape[0] != g.FF ||
+-            (int) td->shape[1] != g.LAT || (int) tu->shape[2] != g.E || (int) td->shape[2] != g.E) {
+-            err = L(l, "expert tensors have an unexpected shape");
++        // this layer's own geometry, from its tensors (Bolt: 240-496 experts and FF 1536-2560 by layer; Super-VL
++        // is uniform).  up [LAT][FF][E], down [FF][LAT][E], router [N][E], bias [E].
++        y.layer_ff = (int) tu->shape[1];
++        y.layer_e = (int) tu->shape[2];
++        size_t sr = 0, sb = 0;
++        const strata::TensorInfo* tr = find(L(l, "ffn_gate_inp.weight"), sr);
++        const strata::TensorInfo* tb = find(L(l, "exp_probs_b.bias"), sb);
++        char why[256];
++        std::snprintf(why, sizeof why, "up %lldx%lldx%lld, down %lldx%lldx%lld, router %lldx%lld, bias %lld; latent %d",
++                      (long long) tu->shape[0], (long long) tu->shape[1], (long long) tu->shape[2],
++                      (long long) td->shape[0], (long long) td->shape[1], (long long) td->shape[2],
++                      (long long) tr->shape[0], (long long) tr->shape[1], (long long) tb->shape[0], g.LAT);
++        if ((int) tu->shape[0] != g.LAT || (int) td->shape[1] != g.LAT || (int) td->shape[0] != y.layer_ff ||
++            (int) td->shape[2] != y.layer_e || (int) tr->shape[0] != g.N || (int) tr->shape[1] != y.layer_e ||
++            (int) tb->shape[0] != y.layer_e) {
++            err = L(l, "expert tensors have inconsistent shapes: ") + why;
++            return false;
++        }
++        if (y.layer_e < g.top_k || y.layer_e > 512 || y.layer_ff <= 0 || y.layer_ff % 32) {
++            // k_route takes <= 512 experts (one block); the block sizes are checked by the expert kernels below
++            err = L(l, "expert geometry this driver does not take (<= 512 experts, >= top-k, FF a multiple of 32): ") + why;
+             return false;
+         }
+-        if (!K::native_expert_ungated_supported((int) tu->type, (int) td->type, g.LAT, g.FF)) {
++        if (!K::native_expert_ungated_supported((int) tu->type, (int) td->type, g.LAT, y.layer_ff)) {
+             err = L(l, "experts are ") + tu->type_name() + "/" + td->type_name() +
+                   ", which the native expert kernels do not take";
+             return false;
+         }
+-        y.L = K::native_expert_layout_ungated((int) tu->type, (int) td->type, g.LAT, g.FF);
++        y.L = K::native_expert_layout_ungated((int) tu->type, (int) td->type, g.LAT, y.layer_ff);
+         y.stride = (y.L.bytes + 255) / 256 * 256;
+-        y.up_bytes = (size_t) g.FF * y.L.gu_row;
++        y.up_bytes = (size_t) y.layer_ff * y.L.gu_row;
+         y.d_bytes = (size_t) g.LAT * y.L.d_row;
+         y.src_up = gm.shard(su).tensor_data(*tu);
+         y.src_down = gm.shard(sd).tensor_data(*td);
+-        if (!strata::nemotron_h::cpu_fmt((int) tu->type, (int) td->type, g.LAT, g.FF, y.fmt, err)) return false;
++        if (!strata::nemotron_h::cpu_fmt((int) tu->type, (int) td->type, g.LAT, y.layer_ff, y.fmt, err)) return false;
+         if (y.fmt.up_row != y.L.gu_row || y.fmt.d_row != y.L.d_row) {
+             err = "the CPU and GPU expert row sizes differ";
+             return false;
+@@ -377,6 +509,28 @@ bool load(const std::string& path, Model& m, std::string& err) {
+         m.mtp_moe.norm = m.mtp_post_norm;
+         if (!load_moe(l, m.mtp_moe.moe)) return false;
+     }
++    {
++        // every buffer sized by g.E / g.FF (router logits, histograms, the slot tables, the expert scratch, the
++        // prompt GEMM's up rows) takes the widest layer; each layer computes with its own layer_e / layer_ff
++        int e_max = 0, e_min = 1 << 30, ff_max = 0, ff_min = 1 << 30;
++        auto take = [&](const Moe& y) {
++            e_max = std::max(e_max, y.layer_e); e_min = std::min(e_min, y.layer_e);
++            ff_max = std::max(ff_max, y.layer_ff); ff_min = std::min(ff_min, y.layer_ff);
++        };
++        for (const Layer& y : m.layers)
++            if (y.kind == Kind::Moe) take(y.moe);
++        if (m.has_mtp) take(m.mtp_moe.moe);
++        if (e_max == 0) { err = "no MoE layer"; return false; }
++        if (e_max > g.E && g.E != 0) std::fprintf(stderr, "strata-nh: expert_count %d < a layer's %d experts: using %d\n", g.E, e_max, e_max);
++        g.E = std::max(g.E, e_max);
++        g.FF = ff_max;
++        if (e_min != e_max || ff_min != ff_max || mixed_ff)
++            std::fprintf(stderr, "strata-nh: per-layer experts: %d-%d experts, FF %d-%d (buffers sized for %d / %d)\n",
++                         e_min, e_max, ff_min, ff_max, g.E, g.FF);
++        if (nvfp4_mats)
++            std::fprintf(stderr, "strata-nh: %d NVFP4 matrices transcoded to Q8_0 (%.2f GiB in VRAM; no native NVFP4 MMVQ)\n",
++                         nvfp4_mats, (double) nvfp4_bytes / (1 << 30));
++    }
+     m.out_norm = f32("output_norm.weight");
+     {
+         size_t s = 0;
+@@ -676,8 +830,8 @@ struct Engine {
+     /// read by prefetch_issue once that sublayer's kernels are queued too.
+     void prefetch_begin(const Layer& Ln, int T) {
+         const Geo& g = m->g;
+-        f32mm(Ln.moe.router, h, logits_pf, g.N, g.E, T);
+-        k_route<<<T, 512, 0, st>>>(logits_pf, Ln.moe.bias, g.E, g.top_k, g.w_scale, g.w_norm, ids_pf, wts_pf);
++        f32mm(Ln.moe.router, h, logits_pf, g.N, Ln.moe.layer_e, T);
++        k_route<<<T, 512, 0, st>>>(logits_pf, Ln.moe.bias, Ln.moe.layer_e, g.top_k, g.w_scale, g.w_norm, ids_pf, wts_pf);
+         CK(cudaMemcpyAsync(h_pfids, ids_pf, (size_t) T * g.top_k * 4, cudaMemcpyDeviceToHost, st));
+         CK(cudaEventRecord(ev_pfroute, st));
+     }
+@@ -958,10 +1112,10 @@ struct Engine {
+     void moe(const Layer& Lr, int T) {
+         const Geo& g = m->g;
+         const Moe& M = Lr.moe;
+-        const int mi = Lr.idx, N = g.N, Kp = g.top_k, LAT = g.LAT, FF = g.FF;
++        const int mi = Lr.idx, N = g.N, Kp = g.top_k, LAT = g.LAT;   // FF / E: this layer's (M.layer_ff / layer_e)
+         const int n_ent = T * Kp;
+-        f32mm(M.router, h, logits_r, N, g.E, T);
+-        k_route<<<T, 512, 0, st>>>(logits_r, M.bias, g.E, Kp, g.w_scale, g.w_norm, ids, ewts);
++        f32mm(M.router, h, logits_r, N, M.layer_e, T);
++        k_route<<<T, 512, 0, st>>>(logits_r, M.bias, M.layer_e, Kp, g.w_scale, g.w_norm, ids, ewts);
+         prep(h, N, T, xq);                     // (h's image serves the latent and the shared expert's up)
+         apply(M.lat_down, xq, hl, T);
+         const int32_t* prow = nullptr;
+@@ -1097,7 +1251,7 @@ struct Engine {
+             CK(cudaStreamSynchronize(st));
+             Hy& Hh = hy[(size_t) mi];
+             int b0 = 0;
+-            for (int xid = 0; xid < g.E; ++xid) {
++            for (int xid = 0; xid < M.layer_e; ++xid) {
+                 const int c = h_cnt[xid];
+                 if (!warming) { Hh.score[(size_t) xid] += c; Hh.total[(size_t) xid] += c; }
+                 const bool res = Hh.slot_of[(size_t) xid] >= 0;
+@@ -1110,9 +1264,9 @@ struct Engine {
+                     ++hy_streamed;
+                 }
+                 if (c > 0) {
+-                    gemm.native((const uint16_t*) (xg16 + (size_t) b0 * LAT), M.L.gu_type, w, ubuf, c, FF, LAT);
+-                    k_relu2_f16<<<grid1((int64_t) c * FF), kThreads, 0, st>>>(ubuf, hb16, (int64_t) c * FF);
+-                    gemm.native((const uint16_t*) hb16, M.L.d_type, w + M.L.down_off, eparts + (size_t) b0 * LAT, c, LAT, FF);
++                    gemm.native((const uint16_t*) (xg16 + (size_t) b0 * LAT), M.L.gu_type, w, ubuf, c, M.layer_ff, LAT);
++                    k_relu2_f16<<<grid1((int64_t) c * M.layer_ff), kThreads, 0, st>>>(ubuf, hb16, (int64_t) c * M.layer_ff);
++                    gemm.native((const uint16_t*) hb16, M.L.d_type, w + M.L.down_off, eparts + (size_t) b0 * LAT, c, LAT, M.layer_ff);
+                 }
+                 if (!res) xs.done(item, st);
+                 b0 += c;
+@@ -1138,7 +1292,7 @@ struct Engine {
+         for (int mi : mis) {
+             const Moe& M = moe_layer(mi).moe;
+             const Hy& Hh = hy[(size_t) mi];
+-            for (int xid = 0; xid < m->g.E; ++xid)
++            for (int xid = 0; xid < M.layer_e; ++xid)
+                 if (Hh.slot_of[(size_t) xid] < 0)
+                     items.push_back({M.up_of(xid), M.down_of(xid), M.up_bytes, M.d_bytes});
+         }
+@@ -1248,13 +1402,12 @@ struct Engine {
+     void rebalance(int max_swaps) {
+         static const bool off = std::getenv("STRATA_NH_FIXED_SLOTS") != nullptr;
+         if (off || warming) return;
+-        const int ne = m->g.E;
+         int left = max_swaps;
+         CK(cudaStreamSynchronize(st));
+         for (size_t mi = 0; mi < hy.size() && left > 0; ++mi) {
+             Hy& Hh = hy[mi];
+             const Moe& M = moe_layer((int) mi).moe;
+-            const int S_ = M.n_slots;
++            const int S_ = M.n_slots, ne = M.layer_e;   // this layer's experts only
+             if (S_ <= 0 || S_ >= ne) continue;
+             std::vector<int> order((size_t) ne);
+             for (int x_ = 0; x_ < ne; ++x_) order[(size_t) x_] = x_;
+@@ -1283,7 +1436,7 @@ struct Engine {
+                 ++hy_swaps;
+                 changed = true;
+             }
+-            if (changed) CK(cudaMemcpyAsync(Hh.slot_of_d, Hh.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st));
++            if (changed) CK(cudaMemcpyAsync(Hh.slot_of_d, Hh.slot_of.data(), Hh.slot_of.size() * 4, cudaMemcpyHostToDevice, st));
+             for (double& v : Hh.score) v *= 0.5;
+             CK(cudaStreamSynchronize(st));   // slot_of's host copy is pageable
+         }
+@@ -1468,11 +1621,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
+     for (Layer& L : m.layers)
+         if (L.kind == Kind::Moe) all.push_back(&L.moe);
+     if (m.has_mtp) all.push_back(&m.mtp_moe.moe);
+-    size_t per_slot = 0, max_stride = 0, total = 0;
++    size_t max_stride = 0, total = 0;
+     for (Moe* M : all) {
+-        per_slot += M->stride;
+         max_stride = std::max(max_stride, M->stride);
+-        total += (size_t) g.E * M->stride;
++        total += (size_t) M->layer_e * M->stride;   // each layer's own expert count (Bolt: 240-496)
+     }
+     // ---- the pinned arena
+     bool have_arena = false;
+@@ -1508,19 +1660,23 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
+             }
+             if (base != nullptr) {
+                 size_t off = 0;
++                std::vector<int> first;   // the item index of each layer's expert 0
++                int n_items = 0;
+                 for (Moe* M : all) {
+                     M->host = base + off;
+-                    off += (size_t) g.E * M->stride;
++                    off += (size_t) M->layer_e * M->stride;
++                    first.push_back(n_items);
++                    n_items += M->layer_e;
+                 }
+                 // filled by 6 threads (from the page cache, or the disk on a cold start)
+                 std::atomic<int> next{0};
+-                const int n_items = (int) all.size() * g.E;
+                 std::vector<std::thread> ts;
+                 for (int k = 0; k < 6; ++k)
+                     ts.emplace_back([&] {
+                         for (int i; (i = next.fetch_add(1)) < n_items;) {
+-                            Moe& M = *all[(size_t) (i / g.E)];
+-                            const int e = i % g.E;
++                            const size_t li = (size_t) (std::upper_bound(first.begin(), first.end(), i) - first.begin() - 1);
++                            Moe& M = *all[li];
++                            const int e = i - first[li];
+                             uint8_t* dst = M.host + (size_t) e * M.stride;
+                             std::memcpy(dst, M.src_up + (size_t) e * M.up_bytes, M.up_bytes);
+                             std::memcpy(dst + M.L.down_off, M.src_down + (size_t) e * M.d_bytes, M.d_bytes);
+@@ -1550,8 +1706,25 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
+     CK(cudaMemGetInfo(&fr, &tot));
+     const size_t reserve = (size_t) std::max(256, reserve_mib) << 20;   // --vram-reserve-mib (the server's: 700)
+     const size_t budget = vram_gib >= 0 ? (size_t) (vram_gib * (double) (1ull << 30)) : (fr > reserve ? fr - reserve : 0);
+-    int S_ = slots > 0 ? std::min(g.E, slots) : (int) std::min<size_t>((size_t) g.E, budget / std::max<size_t>(per_slot, 1));
++    // the same slot count S for every layer, capped at the layer's own experts (a 240-expert layer never takes more
++    // than 240): the largest S whose capped sum fits the budget
++    auto cost = [&](int s) {
++        size_t c = 0;
++        for (Moe* M : all) c += (size_t) std::min(s, M->layer_e) * M->stride;
++        return c;
++    };
++    int S_ = 0;
++    if (slots > 0) S_ = std::min(g.E, slots);
++    else {
++        int lo = 0, hi = g.E;
++        while (lo < hi) {
++            const int mid = (lo + hi + 1) / 2;
++            if (cost(mid) <= budget) lo = mid; else hi = mid - 1;
++        }
++        S_ = lo;
++    }
+     if (S_ < 0) S_ = 0;
++    size_t used = 0;
+     std::vector<std::vector<double>> prof;
+     const bool have_prof = !profile.empty() && load_profile(profile, (int) all.size(), g.E, prof);
+     if (!profile.empty())
+@@ -1559,18 +1732,20 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
+     E.hy.resize(all.size());
+     for (size_t mi = 0; mi < all.size(); ++mi) {
+         Moe& M = *all[mi];
+-        M.n_slots = S_;
+-        CK(cudaMalloc(&M.slots, M.stride * (size_t) std::max(S_, 1) + kTail));
+-        CK(cudaMemset(M.slots, 0, M.stride * (size_t) std::max(S_, 1) + kTail));
+-        std::vector<int> order((size_t) g.E);
+-        for (int x = 0; x < g.E; ++x) order[(size_t) x] = x;
++        const int Sl = std::min(S_, M.layer_e);
++        M.n_slots = Sl;
++        used += (size_t) Sl * M.stride;
++        CK(cudaMalloc(&M.slots, M.stride * (size_t) std::max(Sl, 1) + kTail));
++        CK(cudaMemset(M.slots, 0, M.stride * (size_t) std::max(Sl, 1) + kTail));
++        std::vector<int> order((size_t) M.layer_e);   // only this layer's experts (the tables stay g.E wide)
++        for (int x = 0; x < M.layer_e; ++x) order[(size_t) x] = x;
+         if (have_prof)
+             std::stable_sort(order.begin(), order.end(),
+                              [&](int a, int b) { return prof[mi][(size_t) a] > prof[mi][(size_t) b]; });
+         Engine::Hy& H = E.hy[mi];
+         H.slot_of.assign((size_t) g.E, -1);
+-        H.exp_in_slot.assign((size_t) S_, 0);
+-        for (int s = 0; s < S_; ++s) {
++        H.exp_in_slot.assign((size_t) Sl, 0);
++        for (int s = 0; s < Sl; ++s) {
+             const int x = order[(size_t) s];
+             H.slot_of[(size_t) x] = s;
+             H.exp_in_slot[(size_t) s] = x;
+@@ -1606,7 +1781,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
+     CK(cudaDeviceSynchronize());
+     std::fprintf(stderr, "strata-nh: hybrid experts: %d of %d per layer in VRAM (%.2f GiB of %.2f GiB), a batch of <= %d rows "
+                  "on the GPU + %d CPU threads (PCIe share %.2f, up to %d experts; prefetch %d), bigger chunks streamed through "
+-                 "%d buffers (%.2f GiB); %.1f s\n", S_, g.E, (double) S_ * per_slot / (1 << 30), (double) total / (1 << 30),
++                 "%d buffers (%.2f GiB); %.1f s\n", S_, g.E, (double) used / (1 << 30), (double) total / (1 << 30),
+                  E.hybrid_t, E.pool->threads(), E.pcie_frac, E.pcie_cap, E.pf_cap, E.xs.nr,
+                  (double) E.xs.nr * max_stride / (1 << 30), ms_since(t0) / 1000.0);
+     (void) err;

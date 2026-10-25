@@ -59,7 +59,8 @@ static double rel(const std::vector<float>& a, const std::vector<float>& b) {
 
 namespace {
 constexpr int NT = 3, E = 7;
-constexpr int64_t H = 2560, FF = 640;
+// Flash-Next's shape by default; the real-rows mode takes each layer's own from its tensors (Ornith-1.5-122B: 3072 / 1024)
+int64_t H = 2560, FF = 640;
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
@@ -866,6 +867,10 @@ int main(int argc, char** argv) {
                 if (t[r]) data[r] = model.shard(at).tensor_data(*t[r]);
             }
             if (!t[0] || !t[1] || !t[2]) { std::printf("layer %d: no expert tensors\n", l); ++failures; continue; }
+            H = (int64_t) t[0]->shape[0];
+            FF = (int64_t) t[0]->shape[1];
+            std::printf("layer %d: %s gate/up, %s down, n_embd %lld, FF %lld\n", l, t[0]->type_name(), t[2]->type_name(),
+                        (long long) H, (long long) FF);
             cpu::NativeFmt f;
             std::string err;
             if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {

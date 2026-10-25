@@ -1,0 +1,803 @@
+# vram agent (2026-10-24): --kv q8_0|q4_0 and --nvfp4 native for strata-nh. Only this agent's hunks of nh_engine.cu
+# (the file also carries opencode / DFlash edits). Files: src/nemotron_h/nh_engine.cu, src/nemotron_h/nh_kernels.cuh,
+# tools/nemotron_h/nh_quant_test.cu (new). Hunk line numbers are against HEAD.
+diff --git a/src/nemotron_h/nh_engine.cu b/src/nemotron_h/nh_engine.cu
+index 42a973b9..4173a0f8 100644
+--- a/src/nemotron_h/nh_engine.cu
++++ b/src/nemotron_h/nh_engine.cu
+@@ -27,8 +27,11 @@
+ #include "strata/nemotron_h/cpu_experts.hpp"
+ #include "strata/nemotron_h/engine.hpp"
+ #include "strata/prefill/gemm.hpp"
++#include "strata/nemotron_h/slot_plan.hpp"
+ 
+ #include "nh_kernels.cuh"
++#include "ggml.h"   // nvfp4_check: ggml-cpu's NVFP4 to_float
++#include "nh_dflash.cuh"
+ 
+ #include <cublas_v2.h>
+ #include <cuda_fp16.h>
+@@ -90,8 +94,14 @@ struct Mat {
+     const uint8_t* d = nullptr;   // device, GGUF blocks
+     int type = -1;
+     int n_in = 0, n_out = 0;
++    float s2 = 1.f;               // native NVFP4 (type 40, --nvfp4 native): the per-tensor .scale, on the output
+ };
+ 
++// --nvfp4 native: NVFP4 matrices stay NVFP4 in VRAM (4.5 bits a weight; decode on iq_kernels' NVFP4 MMVQ, a prompt
++// chunk on its FP16 dequant + the FP16 GEMM, the .scale on the FP32 output as llama.cpp's build_lora_mm does).
++// Off (default): the Q8_0 transcode below.
++bool g_nvfp4_native = false;
++
+ enum class Kind { Mamba, Attn, Moe };
+ 
+ struct Moe {
+@@ -201,6 +214,140 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
+ 
+ const strata::MetaValue* meta(const strata::GgufModel& gm, const std::string& key) { return gm.meta().get(key); }
+ 
++// ---- NVFP4 -> Q8_0 at load (the native MMVQ has no NVFP4 path).  Bolt's 24GB QAT file stores the Mamba in/out
++// projections as NVFP4 (64-value blocks: four UE4M3 scales of 16 values, E2M1 codes) with a per-tensor F32 `.scale`
++// that llama.cpp multiplies into the matmul's output (build_lora_mm's w_s).  Each 32-value Q8_0 block takes the exact
++// dequantized values (times that scale) rounded to int8 against the block's max: the usual Q8_0 error, ~2x the
++// bytes of NVFP4 (8.5 vs 4.5 bits a weight).
++constexpr int kTypeNvfp4 = 40, kTypeQ8_0 = 8;
++float ue4m3_to_f32(uint8_t x) {   // ggml_ue4m3_to_fp32, including its 0.5
++    if (x == 0 || x == 0x7F) return 0.f;
++    const int e = (x >> 3) & 0xF, mt = x & 0x7;
++    const float raw = e == 0 ? std::ldexp((float) mt, -9) : std::ldexp(1.f + (float) mt / 8.f, e - 7);
++    return raw * 0.5f;
++}
++std::vector<uint8_t> nvfp4_to_q8_0(const uint8_t* src, int64_t n_in, int64_t n_out, float scale2) {
++    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};   // kvalues_mxfp4
++    const int64_t nb4 = n_in / 64, nb8 = n_in / 32;
++    std::vector<uint8_t> out((size_t) (n_out * nb8 * 34));
++    auto rows = [&](int64_t r0, int64_t r1) {
++        float v[64];
++        for (int64_t r = r0; r < r1; ++r) {
++            const uint8_t* rb = src + (size_t) (r * nb4 * 36);
++            uint8_t* ob = out.data() + (size_t) (r * nb8 * 34);
++            for (int64_t b = 0; b < nb4; ++b) {
++                const uint8_t* blk = rb + b * 36;   // d[4], qs[32]
++                for (int s = 0; s < 4; ++s) {
++                    const float d = ue4m3_to_f32(blk[s]) * scale2;
++                    for (int j = 0; j < 8; ++j) {
++                        const uint8_t q = blk[4 + s * 8 + j];
++                        v[s * 16 + j] = kv[q & 0x0F] * d;
++                        v[s * 16 + j + 8] = kv[q >> 4] * d;
++                    }
++                }
++                for (int h = 0; h < 2; ++h) {
++                    const float* x = v + 32 * h;
++                    float amax = 0.f;
++                    for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
++                    const float dq = amax / 127.f, id = dq != 0.f ? 1.f / dq : 0.f;
++                    uint8_t* q8 = ob + (size_t) ((2 * b + h) * 34);
++                    const __half hd = __float2half(dq);
++                    std::memcpy(q8, &hd, 2);
++                    for (int i = 0; i < 32; ++i) q8[2 + i] = (uint8_t) (int8_t) std::lrintf(x[i] * id);
++                }
++            }
++        }
++    };
++    const int nt = (int) std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
++    std::vector<std::thread> ts;
++    for (int t = 0; t < nt; ++t) ts.emplace_back(rows, n_out * t / nt, n_out * (t + 1) / nt);
++    for (auto& t : ts) t.join();
++    return out;
++}
++
++// STRATA_NH_NVFP4_CHECK=1 (--nvfp4 native): each NVFP4 matrix checked at load on 256 sampled rows against ggml-cpu's
++// own to_float (dequantize_row_nvfp4): (1) iq_dequant_f32 bitwise, (2) iq_dequant_f16 (the prompt's) bitwise against
++// FP16 of it, (3) the decode MMVQ (+ .scale) against a double dot of ggml's weights with the dequantized q8_1
++// activation, beside the same for the Q8_0 transcode (what --nvfp4 q8 runs).  Any (1)/(2) mismatch or a (3) rel-RMS
++// above 1e-5 exits.
++void nvfp4_check(const std::string& name, const uint8_t* src, const uint8_t* d, int n_in, int n_out, float scale2) {
++    static cudaStream_t cs = [] { cudaStream_t c; CK(cudaStreamCreate(&c)); return c; }();
++    const ggml_type_traits* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
++    const size_t rb = (size_t) n_in / 64 * 36;
++    if (tr->blck_size != 64 || tr->type_size != 36) { std::fprintf(stderr, "nvfp4 check: ggml's block is not 64/36\n"); std::exit(1); }
++    const int nr = std::min(256, n_out);
++    std::vector<int> rows((size_t) nr);
++    for (int i = 0; i < nr; ++i) rows[(size_t) i] = (int) ((int64_t) i * n_out / nr);
++    std::vector<float> ref((size_t) n_in), g32((size_t) n_in);
++    std::vector<__half> g16((size_t) n_in);
++    float* d32 = nullptr;
++    __half* d16 = nullptr;
++    CK(cudaMalloc(&d32, (size_t) n_in * 4));
++    CK(cudaMalloc(&d16, (size_t) n_in * 2));
++    // the activation: a fixed random row, its q8_1 image (the engine's quantizer) and that image dequantized
++    std::mt19937 rng(77);
++    std::normal_distribution<float> nd(0.f, 1.f);
++    std::vector<float> x((size_t) n_in), xd((size_t) n_in);
++    for (auto& v : x) v = nd(rng);
++    const size_t qb = K::native_q8_1_bytes(n_in, 1);
++    std::vector<uint8_t> hq(qb);
++    float *dx = nullptr, *dy = nullptr, *dy8 = nullptr;
++    void* dq = nullptr;
++    CK(cudaMalloc(&dx, (size_t) n_in * 4));
++    CK(cudaMalloc(&dq, qb));
++    CK(cudaMalloc(&dy, (size_t) n_out * 4));
++    CK(cudaMalloc(&dy8, (size_t) n_out * 4));
++    CK(cudaMemcpy(dx, x.data(), (size_t) n_in * 4, cudaMemcpyHostToDevice));
++    K::native_quantize_q8_1(dx, dq, n_in, 1, cs);
++    CK(cudaMemcpy(hq.data(), dq, qb, cudaMemcpyDeviceToHost));
++    for (int b = 0; b < n_in / 32; ++b) {
++        const uint8_t* blk = hq.data() + (size_t) b * 36;
++        uint16_t dh;
++        std::memcpy(&dh, blk, 2);
++        const float db = f16_to_f32(dh);
++        for (int i = 0; i < 32; ++i) xd[(size_t) b * 32 + i] = (float) (int8_t) blk[4 + i] * db;
++    }
++    K::iq_mmvq(kTypeNvfp4, d, dq, dy, n_in, n_out, 1, cs);
++    // the transcode's result on the same activation (scale folded into the Q8_0 rows)
++    const std::vector<uint8_t> q8 = nvfp4_to_q8_0(src, n_in, n_out, scale2);
++    uint8_t* dw8 = nullptr;
++    CK(cudaMalloc(&dw8, q8.size() + kTail));
++    CK(cudaMemcpy(dw8, q8.data(), q8.size(), cudaMemcpyHostToDevice));
++    K::native_mmvq(kTypeQ8_0, dw8, dq, dy8, n_in, n_out, 1, cs);
++    std::vector<float> y((size_t) n_out), y8((size_t) n_out);
++    CK(cudaStreamSynchronize(cs));
++    CK(cudaMemcpy(y.data(), dy, (size_t) n_out * 4, cudaMemcpyDeviceToHost));
++    CK(cudaMemcpy(y8.data(), dy8, (size_t) n_out * 4, cudaMemcpyDeviceToHost));
++    long long bad32 = 0, bad16 = 0;
++    double e2 = 0, e2q8 = 0, r2 = 0;
++    for (int r : rows) {
++        tr->to_float(src + (size_t) r * rb, ref.data(), n_in);
++        K::iq_dequant_f32(kTypeNvfp4, d + (size_t) r * rb, n_in, d32, cs);
++        K::iq_dequant_f16(kTypeNvfp4, d + (size_t) r * rb, n_in, (uint16_t*) d16, cs);
++        CK(cudaStreamSynchronize(cs));
++        CK(cudaMemcpy(g32.data(), d32, (size_t) n_in * 4, cudaMemcpyDeviceToHost));
++        CK(cudaMemcpy(g16.data(), d16, (size_t) n_in * 2, cudaMemcpyDeviceToHost));
++        double dot = 0;
++        for (int i = 0; i < n_in; ++i) {
++            if (std::memcmp(&ref[(size_t) i], &g32[(size_t) i], 4)) ++bad32;
++            const __half h = __float2half(ref[(size_t) i]);
++            if (std::memcmp(&h, &g16[(size_t) i], 2)) ++bad16;
++            dot += (double) ref[(size_t) i] * xd[(size_t) i];
++        }
++        dot *= scale2;
++        const double yg = (double) y[(size_t) r] * scale2;   // the engine scales the MMVQ's output by s2
++        e2 += (yg - dot) * (yg - dot);
++        e2q8 += ((double) y8[(size_t) r] - dot) * ((double) y8[(size_t) r] - dot);
++        r2 += dot * dot;
++    }
++    const double rel = std::sqrt(e2 / std::max(r2, 1e-300)), relq8 = std::sqrt(e2q8 / std::max(r2, 1e-300));
++    std::fprintf(stderr, "strata-nh: nvfp4 check %s [%d x %d, scale %g]: f32 dequant %lld / f16 dequant %lld of %lld "
++                 "values differ from ggml to_float; MMVQ rel-RMS %.2e (the Q8_0 transcode: %.2e)\n", name.c_str(), n_out,
++                 n_in, scale2, bad32, bad16, (long long) nr * n_in, rel, relq8);
++    CK(cudaFree(d32)); CK(cudaFree(d16)); CK(cudaFree(dx)); CK(cudaFree(dq)); CK(cudaFree(dy)); CK(cudaFree(dy8)); CK(cudaFree(dw8));
++    if (bad32 || bad16 || !(rel < 1e-5)) { std::fprintf(stderr, "strata-nh: nvfp4 check FAILED on %s\n", name.c_str()); std::exit(1); }
++}
++
+ bool load(const std::string& path, Model& m, std::string& err) {
+     const auto t0 = Clock::now();
+     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+@@ -274,6 +446,59 @@ bool load(const std::string& path, Model& m, std::string& err) {
+         w.type = (int) t->type;
+         w.n_in = (int) t->shape[0];
+         w.n_out = (int) t->shape[1];
++        // a per-tensor `.scale` (NVFP4's second-level scale) is folded into the weights; on any other type it would
++        // be silently dropped, so it is refused
++        const std::string base = name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0
++                                     ? name.substr(0, name.size() - 7) : name;
++        size_t ss = 0;
++        const strata::TensorInfo* ts = gm.find(base + ".scale", &ss);
++        float scale2 = 1.f;
++        if (ts) {
++            if (ts->elements() != 1 || ts->type != 0) {
++                std::fprintf(stderr, "strata-nh: %s.scale is not one F32 value\n", base.c_str());
++                std::exit(1);
++            }
++            std::memcpy(&scale2, gm.shard(ss).tensor_data(*ts), 4);
++            if (w.type != kTypeNvfp4) {
++                std::fprintf(stderr, "strata-nh: %s has a .scale on a %s matrix, which this driver does not apply\n",
++                             name.c_str(), t->type_name());
++                std::exit(1);
++            }
++        }
++        if (w.type == kTypeNvfp4 && g_nvfp4_native) {
++            if (w.n_in % 256) {   // iq_dequant_f16 takes whole 256-value superblocks
++                std::fprintf(stderr, "strata-nh: %s is NVFP4 with a row of %d (not whole 256s)\n", name.c_str(), w.n_in);
++                std::exit(1);
++            }
++            const uint64_t nb = strata::tensor_payload_bytes(*t);
++            uint8_t* d = nullptr;
++            CK(cudaMalloc(&d, nb + kTail));
++            CK(cudaMemset(d + nb, 0, kTail));
++            CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
++            if (std::getenv("STRATA_NH_NVFP4_CHECK")) nvfp4_check(name, gm.shard(s).tensor_data(*t), d, w.n_in, w.n_out, scale2);
++            bytes += nb;
++            ++nvfp4_mats;
++            nvfp4_bytes += nb;
++            w.d = d;
++            w.s2 = scale2;
++            return w;
++        }
++        if (w.type == kTypeNvfp4) {
++            if (w.n_in % 64) {
++                std::fprintf(stderr, "strata-nh: %s is NVFP4 with a row of %d (not whole 64-blocks)\n", name.c_str(), w.n_in);
++                std::exit(1);
++            }
++            const std::vector<uint8_t> q = nvfp4_to_q8_0(gm.shard(s).tensor_data(*t), w.n_in, w.n_out, scale2);
++            uint8_t* d = nullptr;
++            CK(cudaMalloc(&d, q.size()));
++            CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
++            bytes += q.size();
++            ++nvfp4_mats;
++            nvfp4_bytes += q.size();
++            w.type = kTypeQ8_0;
++            w.d = d;
++            return w;
++        }
+         if (!K::native_mmvq_supported(w.type)) {
+             std::fprintf(stderr, "strata-nh: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
+             std::exit(1);
+@@ -377,6 +620,29 @@ bool load(const std::string& path, Model& m, std::string& err) {
+         m.mtp_moe.norm = m.mtp_post_norm;
+         if (!load_moe(l, m.mtp_moe.moe)) return false;
+     }
++    {
++        // every buffer sized by g.E / g.FF (router logits, histograms, the slot tables, the expert scratch, the
++        // prompt GEMM's up rows) takes the widest layer; each layer computes with its own layer_e / layer_ff
++        int e_max = 0, e_min = 1 << 30, ff_max = 0, ff_min = 1 << 30;
++        auto take = [&](const Moe& y) {
++            e_max = std::max(e_max, y.layer_e); e_min = std::min(e_min, y.layer_e);
++            ff_max = std::max(ff_max, y.layer_ff); ff_min = std::min(ff_min, y.layer_ff);
++        };
++        for (const Layer& y : m.layers)
++            if (y.kind == Kind::Moe) take(y.moe);
++        if (m.has_mtp) take(m.mtp_moe.moe);
++        if (e_max == 0) { err = "no MoE layer"; return false; }
++        if (e_max > g.E && g.E != 0) std::fprintf(stderr, "strata-nh: expert_count %d < a layer's %d experts: using %d\n", g.E, e_max, e_max);
++        g.E = std::max(g.E, e_max);
++        g.FF = ff_max;
++        if (e_min != e_max || ff_min != ff_max || mixed_ff)
++            std::fprintf(stderr, "strata-nh: per-layer experts: %d-%d experts, FF %d-%d (buffers sized for %d / %d)\n",
++                         e_min, e_max, ff_min, ff_max, g.E, g.FF);
++        if (nvfp4_mats)
++            std::fprintf(stderr, g_nvfp4_native ? "strata-nh: %d NVFP4 matrices kept native (%.2f GiB in VRAM, --nvfp4 native)\n"
++                                                : "strata-nh: %d NVFP4 matrices transcoded to Q8_0 (%.2f GiB in VRAM; no native NVFP4 MMVQ)\n",
++                         nvfp4_mats, (double) nvfp4_bytes / (1 << 30));
++    }
+     m.out_norm = f32("output_norm.weight");
+     {
+         size_t s = 0;
+@@ -546,6 +1081,13 @@ struct Engine {
+     int n_chunk = 0, att_rows = 0;
+     std::vector<float*> conv, S, vbuf;   // per Mamba layer: conv history, state, a verify window's zx rows
+     std::vector<__half*> kc, vc;         // per attention layer (+ the MTP block's at n_attn)
++    // --kv q8_0 / q4_0 (kv_fmt 1 / 2): codes + per-32 FP16 scales instead of kc / vc (nh_kernels.cuh); the prompt's
++    // GEMMs read FP16 slices of kKvSlice cells dequantized into kv_tk / kv_tv.  0 (default): the FP16 cache above.
++    int kv_fmt = 0;
++    std::vector<uint8_t*> kq, vq;
++    std::vector<__half*> ks, vs;
++    static constexpr int kKvSlice = 16384;
++    __half *kv_tk = nullptr, *kv_tv = nullptr;
+     strata::prefill::Gemm gemm;
+     cublasHandle_t blas = nullptr;
+     static constexpr int kSplitK = 16;
+@@ -816,15 +1620,31 @@ struct Engine {
+             S.push_back(dalloc((size_t) g.ssm_H * kSsmP * kSsmN));
+             vbuf.push_back(dalloc((size_t) kVerify * vcols));
+         }
++        const size_t kv_cells = (size_t) g.HKV * ctx;
++        const size_t kv_row = kv_fmt == 0 ? kHD * 2 : kv_fmt == 1 ? kHD + 8 : kHD / 2 + 8;   // bytes a cell-head
+         for (int i = 0; i < m->n_attn + (m->has_mtp ? 1 : 0); ++i) {
+-            kc.push_back(dalloc_t<__half>((size_t) g.HKV * ctx * kHD));
+-            vc.push_back(dalloc_t<__half>((size_t) g.HKV * ctx * kHD));
++            if (kv_fmt == 0) {
++                kc.push_back(dalloc_t<__half>(kv_cells * kHD));
++                vc.push_back(dalloc_t<__half>(kv_cells * kHD));
++            } else {
++                const size_t cb = kv_cells * (kv_fmt == 1 ? kHD : kHD / 2);
++                kq.push_back(dalloc_t<uint8_t>(cb));
++                vq.push_back(dalloc_t<uint8_t>(cb));
++                ks.push_back(dalloc_t<__half>(kv_cells * 4));
++                vs.push_back(dalloc_t<__half>(kv_cells * 4));
++            }
++        }
++        if (kv_fmt != 0) {
++            kv_tk = dalloc_t<__half>((size_t) std::min(ctx, kKvSlice) * kHD);
++            kv_tv = dalloc_t<__half>((size_t) std::min(ctx, kKvSlice) * kHD);
+         }
+         CK(cudaDeviceSynchronize());
+         size_t fr = 0, tot = 0;
+         CK(cudaMemGetInfo(&fr, &tot));
+-        std::fprintf(stderr, "strata-nh: context %d cells (FP16 KV, %.2f GiB), prompt chunk %d, %.2f GiB of VRAM free\n",
+-                     ctx, (double) kc.size() * 2 * g.HKV * ctx * kHD * 2 / (1 << 30), tmax, (double) fr / (1 << 30));
++        const size_t n_kv = (size_t) (m->n_attn + (m->has_mtp ? 1 : 0));
++        std::fprintf(stderr, "strata-nh: context %d cells (%s KV, %.2f GiB), prompt chunk %d, %.2f GiB of VRAM free\n",
++                     ctx, kv_fmt == 0 ? "FP16" : kv_fmt == 1 ? "Q8_0" : "Q4_0",
++                     (double) n_kv * 2 * kv_cells * kv_row / (1 << 30), tmax, (double) fr / (1 << 30));
+     }
+ 
+     void reset() {
+@@ -846,6 +1666,13 @@ struct Engine {
+     }
+     void mmq(const Mat& w, const void* q, float* out, int T) {
+         const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
++        if (w.type == kTypeNvfp4) {   // --nvfp4 native: iq_kernels' NVFP4 MMVQ, then the tensor scale
++            for (int c0 = 0; c0 < T; c0 += 8)
++                K::iq_mmvq(kTypeNvfp4, w.d, (const char*) q + (size_t) c0 * qb, out + (size_t) c0 * w.n_out, w.n_in,
++                           w.n_out, std::min(8, T - c0), st);
++            k_scale_f32<<<grid1((int64_t) T * w.n_out), kThreads, 0, st>>>(out, (int64_t) T * w.n_out, w.s2);
++            return;
++        }
+         for (int c0 = 0; c0 < T; c0 += 8) {
+             const int nc = std::min(8, T - c0);
+             K::native_mmvq(w.type, w.d, (const char*) q + (size_t) c0 * qb, out + (size_t) c0 * w.n_out, w.n_in,
+@@ -853,6 +1680,17 @@ struct Engine {
+         }
+     }
+     void apply(const Mat& w, const void* q, float* out, int T) {
++        if (T > kGemmT && w.type == kTypeNvfp4) {   // NVFP4 -> FP16 in the GEMM's scratch (row slices), FP16 GEMM
++            const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(w.n_out, gemm.scratch_elems() / w.n_in));
++            const size_t rb = (size_t) w.n_in / 64 * 36;
++            for (int64_t r0 = 0; r0 < w.n_out; r0 += rows) {
++                const int64_t n = std::min<int64_t>(rows, w.n_out - r0);
++                K::iq_dequant_f16(kTypeNvfp4, w.d + (size_t) r0 * rb, n * w.n_in, gemm.scratch(), st);
++                gemm.f16((const uint16_t*) x16, gemm.scratch(), out + r0, T, n, w.n_in, w.n_out);
++            }
++            k_scale_f32<<<grid1((int64_t) T * w.n_out), kThreads, 0, st>>>(out, (int64_t) T * w.n_out, w.s2);
++            return;
++        }
+         if (T > kGemmT) gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
+         else mmq(w, q, out, T);
+     }
+@@ -895,6 +1733,77 @@ struct Engine {
+         mm(L.ssm_out, yg, y, T);
+     }
+ 
++    /// attention()'s cache half over the quantized KV (kv_fmt 1 / 2): store, then the prompt's FP16 GEMMs over
++    /// dequantized slices of kKvSlice cells (scores slice by slice, values accumulated with beta 1) or the decode's
++    /// split-K kernels.  qx / kx / vx in, att out.
++    void attention_q(int li, int T, int64_t p0, const int32_t* dpos, float scale) {
++        const Geo& g = m->g;
++        const int H = g.H, HKV = g.HKV;
++        const bool q4 = kv_fmt == 2;
++        uint8_t *Kq = kq[(size_t) li], *Vq = vq[(size_t) li];
++        __half *Ks = ks[(size_t) li], *Vs = vs[(size_t) li];
++        if (q4) k_kv_store_q<1><<<dim3(HKV, T), kHD, 0, st>>>(kx, vx, Kq, Ks, Vq, Vs, HKV, dpos, ctx);
++        else k_kv_store_q<0><<<dim3(HKV, T), kHD, 0, st>>>(kx, vx, Kq, Ks, Vq, Vs, HKV, dpos, ctx);
++        if (T > kGemmT) {
++            const int P = (int) p0 + T;
++            const int ldp = (P + 7) / 8 * 8;
++            const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
++            const int G = H / HKV;
++            const float one = 1.0f, zero = 0.0f;
++            auto deq = [&](const uint8_t* q, const __half* s, size_t cell0, int n, __half* out) {
++                if (q4) k_kv_deq<1><<<n, kHD, 0, st>>>(q, s, cell0, out);
++                else k_kv_deq<0><<<n, kHD, 0, st>>>(q, s, cell0, out);
++            };
++            k_to_f16<<<grid1((int64_t) T * H * kHD), kThreads, 0, st>>>(qx, q16, (int64_t) T * H * kHD);
++            for (int t0 = 0; t0 < T; t0 += tq) {
++                const int nt = std::min(tq, T - t0);
++                for (int kvh = 0; kvh < HKV; ++kvh) {
++                    const __half* Qh = q16 + ((size_t) t0 * H + kvh * G) * kHD;
++                    float* Sh = att_s + (size_t) kvh * G * nt * ldp;
++                    for (int c0 = 0; c0 < P; c0 += kKvSlice) {
++                        const int pc = std::min(kKvSlice, P - c0);
++                        deq(Kq, Ks, (size_t) kvh * ctx + c0, pc, kv_tk);
++                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, pc, nt, kHD, &one, kv_tk, CUDA_R_16F,
++                                                       kHD, 0, Qh, CUDA_R_16F, H * kHD, kHD, &zero, Sh + c0, CUDA_R_32F,
++                                                       ldp, (long long) nt * ldp, G, CUBLAS_COMPUTE_32F,
++                                                       CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
++                            std::fprintf(stderr, "strata-nh: attention scores GEMM failed\n");
++                            std::exit(1);
++                        }
++                    }
++                }
++                k_attn_softmax16<<<dim3(nt, H), kThreads, 0, st>>>(att_s, att_p16, ldp, nt, P, (int) p0 + t0, scale);
++                for (int kvh = 0; kvh < HKV; ++kvh) {
++                    const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldp;
++                    float* Oh = att + ((size_t) t0 * H + kvh * G) * kHD;
++                    for (int c0 = 0; c0 < P; c0 += kKvSlice) {
++                        const int pc = std::min(kKvSlice, P - c0);
++                        deq(Vq, Vs, (size_t) kvh * ctx + c0, pc, kv_tv);
++                        const float* beta = c0 == 0 ? &zero : &one;
++                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, kHD, nt, pc, &one, kv_tv, CUDA_R_16F,
++                                                       kHD, 0, Sh + c0, CUDA_R_16F, ldp, (long long) nt * ldp, beta, Oh,
++                                                       CUDA_R_32F, H * kHD, kHD, G, CUBLAS_COMPUTE_32F,
++                                                       CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
++                            std::fprintf(stderr, "strata-nh: attention values GEMM failed\n");
++                            std::exit(1);
++                        }
++                    }
++                }
++            }
++            return;
++        }
++        const int rows_per = att_rows / H;
++        for (int t0 = 0; t0 < T; t0 += rows_per) {
++            const int nt = std::min(rows_per, T - t0);
++            const int nc = (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
++            if (q4) k_attn_part_q<1><<<dim3(nc, nt * H), kThreads, 0, st>>>(qx, Kq, Ks, Vq, Vs, dpos, t0, H, HKV, ctx, scale,
++                                                                           n_chunk, pacc, pm, pl);
++            else k_attn_part_q<0><<<dim3(nc, nt * H), kThreads, 0, st>>>(qx, Kq, Ks, Vq, Vs, dpos, t0, H, HKV, ctx, scale,
++                                                                        n_chunk, pacc, pm, pl);
++            k_attn_merge<<<nt * H, kHD, 0, st>>>(pacc, pm, pl, dpos, t0, H, n_chunk, att);
++        }
++    }
++
+     void attention(const Layer& L, int T, int64_t p0, const int32_t* dpos) {
+         const Geo& g = m->g;
+         const int H = g.H, HKV = g.HKV, li = L.idx;
+@@ -902,8 +1811,13 @@ struct Engine {
+         apply(L.wq, xq, qx, T);
+         apply(L.wk, xq, kx, T);
+         apply(L.wv, xq, vx, T);
+-        k_kv_store<<<dim3(HKV, T), kHD, 0, st>>>(kx, vx, kc[(size_t) li], vc[(size_t) li], HKV, dpos, ctx);
+         const float scale = 1.0f / sqrtf((float) kHD);
++        if (kv_fmt != 0) {
++            attention_q(li, T, p0, dpos, scale);
++            mm(L.wo, att, y, T);
++            return;
++        }
++        k_kv_store<<<dim3(HKV, T), kHD, 0, st>>>(kx, vx, kc[(size_t) li], vc[(size_t) li], HKV, dpos, ctx);
+         if (T > kGemmT) {
+             // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs per KV head over the FP16 cache, the causal
+             // softmax in between; the queries in slices whose scores fit
+@@ -1942,7 +2905,9 @@ int strata::nemotron_h::run(int argc, char** argv) {
+     int expert_slots = 0, ring = 64, reserve_mib = 1024, pcie_max = 48, prefetch = 0;
+     float pcie_frac = 0.f;
+     bool arena = true;
+-    std::string profile, profile_save;
++    std::string profile, profile_save, dflash_path, tokens_file;
++    int dflash_n = 7;
++    int kv_fmt = 0;   // --kv
+     int adapt_every = 32, adapt_swaps = 8;
+     double expert_vram = -1.0;
+     bool warm = true, serve_mode = false, pin = false;
+@@ -1988,6 +2956,16 @@ int strata::nemotron_h::run(int argc, char** argv) {
+         else if (a == "--adapt-swaps") adapt_swaps = std::max(0, std::atoi(next().c_str()));
+         else if (a == "--expert-profile-save") profile_save = next();
+         else if (a == "--vram-reserve-mib") reserve_mib = std::atoi(next().c_str());
++        else if (a == "--nvfp4") {   // native: keep NVFP4 matrices NVFP4; q8 (default): transcode to Q8_0
++            const std::string v = next();
++            if (v != "native" && v != "q8") { std::fprintf(stderr, "strata-nh: --nvfp4 takes native or q8\n"); return 2; }
++            g_nvfp4_native = v == "native";
++        }
++        else if (a == "--kv") {   // the attention KV cache: fp16 (default), q8_0, q4_0
++            const std::string v = next();
++            kv_fmt = v == "fp16" || v == "f16" ? 0 : v == "q8_0" || v == "q8" ? 1 : v == "q4_0" || v == "q4" ? 2 : -1;
++            if (kv_fmt < 0) { std::fprintf(stderr, "strata-nh: --kv takes fp16, q8_0 or q4_0\n"); return 2; }
++        }
+         else if (a == "--vision") {}   // the server's: images come as GENI requests, which this engine always takes
+         else if (serve_mode && a.rfind("--", 0) == 0) {
+             const bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
+@@ -1998,8 +2976,9 @@ int strata::nemotron_h::run(int argc, char** argv) {
+             std::fprintf(stderr,
+                          "usage: strata-nh --model GGUF [--max-context 32768] [--chunk 1024] [--mtp N] [--expert-vram GiB]\n"
+                          "       [--expert-slots N] [--hybrid-rows 64] [--cpu-threads N] [--stream-ring 64] [--pin-experts]\n"
+-                         "       [--vram-reserve-mib 1024] [--pcie-frac 0] [--pcie-max 48] [--prefetch 0] [--no-arena]\n"
++                         "       [--kv fp16|q8_0|q4_0] [--nvfp4 q8|native] [--vram-reserve-mib 1024] [--pcie-frac 0] [--pcie-max 48] [--prefetch 0] [--no-arena]\n"
+                          "       [--expert-profile F] [--expert-profile-save F] [--adapt-every 32] [--adapt-swaps 8]\n"
++                         "       [--dflash DRAFTER.gguf] [--dflash-n 7] [--tokens-file F (ids; the bench's prompt)]\n"
+                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] [--dump-layers F] |\n"
+                          "        --bench-pp N --bench-tg N)\n");
+             return 2;
+@@ -2029,7 +3022,13 @@ int strata::nemotron_h::run(int argc, char** argv) {
+     E.adapt_every = adapt_every;
+     E.adapt_swaps = adapt_swaps;
+     (void) pin;
++    E.kv_fmt = kv_fmt;
+     E.init(m, ctx, chunk);
++    if (!dflash_path.empty()) {
++        E.df = &drafter;
++        E.df_n = dflash_n;
++        E.init_dflash();
++    }
+     if (!place_experts(m, E, expert_vram, cpu_threads, expert_slots, ring, arena, reserve_mib, profile, err)) {
+         std::fprintf(stderr, "strata-nh: %s\n", err.c_str());
+         return 1;
+diff --git a/src/nemotron_h/nh_kernels.cuh b/src/nemotron_h/nh_kernels.cuh
+index 66e80ab6..ff581cad 100644
+--- a/src/nemotron_h/nh_kernels.cuh
++++ b/src/nemotron_h/nh_kernels.cuh
+@@ -162,6 +162,11 @@ __global__ void k_to_f16(const float* x, __half* y, int64_t n) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i < n) y[i] = __float2half(x[i]);
+ }
++/// x *= s in place (a native NVFP4 matrix's per-tensor .scale on its FP32 output).
++__global__ void k_scale_f32(float* x, int64_t n, float s) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) x[i] *= s;
++}
+ /// x = relu(x)^2 in place (the shared expert's hidden).
+ __global__ void k_relu2(float* x, int64_t n) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+@@ -343,6 +348,126 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
+     }
+     out[((size_t) t * H + h) * kHD + d] = num / den;
+ }
++// ---- the quantized KV cache (--kv q8_0 / q4_0; fp16 stays the default and the kernels above).  A cell-head row of
++// 128 values is 4 blocks of 32, each with an FP16 scale (ggml's Q8_0 / Q4_0 rounding): codes [kvh][ctx][128 B | 64 B]
++// and scales [kvh][ctx][4].  Q4_0's codes: element e of a row in byte e / 2, low nibble for even e (not ggml's
++// split-half order; only these kernels read it).  KVQ4: 0 = q8_0, 1 = q4_0.
++template <int KVQ4>
++__device__ __forceinline__ void kv_quant_one(float x, int i, uint8_t* q, __half* s, size_t cell) {
++    const int lane = i & 31;
++    if (!KVQ4) {
++        float amax = fabsf(x);
++        for (int m = 16; m > 0; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
++        const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
++        q[cell * kHD + i] = (uint8_t) (int8_t) roundf(__fmul_rn(x, id));
++        if (lane == 0) s[cell * 4 + i / 32] = __float2half(d);
++    } else {
++        // ggml quantize_row_q4_0_ref: the value of largest magnitude (first on ties), d = max / -8
++        float amax = fabsf(x), mx = x;
++        int at = lane;
++        for (int m = 16; m > 0; m >>= 1) {
++            const float oa = __shfl_xor_sync(0xffffffffu, amax, m), om = __shfl_xor_sync(0xffffffffu, mx, m);
++            const int oat = __shfl_xor_sync(0xffffffffu, at, m);
++            if (oa > amax || (oa == amax && oat < at)) { amax = oa; mx = om; at = oat; }
++        }
++        const float d = mx / -8.f, id = d != 0.f ? 1.f / d : 0.f;
++        const int qi = min(15, (int) (int8_t) (__fmul_rn(x, id) + 8.5f));   // no FMA: ggml-cpu's rounding
++        const int hi = __shfl_down_sync(0xffffffffu, qi, 1);
++        if ((lane & 1) == 0) q[cell * (kHD / 2) + i / 2] = (uint8_t) (qi | (hi << 4));
++        if (lane == 0) s[cell * 4 + i / 32] = __float2half(d);
++    }
++}
++/// k_kv_store for the quantized cache: grid (HKV, T), block HD.
++template <int KVQ4>
++__global__ void k_kv_store_q(const float* kx, const float* vx, uint8_t* kq, __half* ks, uint8_t* vq, __half* vs,
++                             int HKV, const int32_t* pos0, int ctx) {
++    const int kh = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
++    const size_t src = ((size_t) t * HKV + kh) * kHD + i, cell = (size_t) kh * ctx + *pos0 + t;
++    kv_quant_one<KVQ4>(kx[src], i, kq, ks, cell);
++    kv_quant_one<KVQ4>(vx[src], i, vq, vs, cell);
++}
++template <int KVQ4>
++__device__ __forceinline__ float kv_deq_one(const uint8_t* q, const __half* s, size_t cell, int i) {
++    const float d = __half2float(s[cell * 4 + i / 32]);
++    if (!KVQ4) return (float) (int8_t) q[cell * kHD + i] * d;
++    const uint8_t b = q[cell * (kHD / 2) + i / 2];
++    return (float) ((int) ((i & 1) ? (b >> 4) : (b & 15)) - 8) * d;
++}
++/// n cells from cell0 of the quantized cache -> FP16 rows [n][HD] (the prompt's GEMMs).  grid n, block HD.
++template <int KVQ4>
++__global__ void k_kv_deq(const uint8_t* q, const __half* s, size_t cell0, __half* out) {
++    const size_t c = blockIdx.x;
++    out[c * kHD + threadIdx.x] = __float2half(kv_deq_one<KVQ4>(q, s, cell0 + c, threadIdx.x));
++}
++/// k_attn_part over the quantized cache (the same chunking, softmax and merge; only the K / V reads differ).
++template <int KVQ4>
++__global__ void k_attn_part_q(const float* q, const uint8_t* kq, const __half* ks, const uint8_t* vq, const __half* vs,
++                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
++                              float* pacc, float* pm, float* pl) {
++    __shared__ float qs[kHD], sc[kChunkCells], sh[kThreads], part[kThreads];
++    const int c = blockIdx.x, row = blockIdx.y;
++    const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
++    const int npos = *pos0 + t + 1;
++    const int p0 = c * kChunkCells;
++    if (p0 >= npos) return;
++    const int j = threadIdx.x;
++    if (j < kHD) qs[j] = q[((size_t) t * H + h) * kHD + j];
++    __syncthreads();
++    const int p = p0 + j;
++    float s = -INFINITY;
++    if (p < npos) {
++        const size_t cell = (size_t) kvh * ctx + p;
++        float a = 0.f;
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            float ab = 0.f;
++            if (!KVQ4) {
++                const int4* kp = (const int4*) (kq + cell * kHD + b * 32);
++#pragma unroll
++                for (int w = 0; w < 2; ++w) {
++                    const int4 v = kp[w];
++                    const int vv[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++                    for (int u = 0; u < 4; ++u)
++#pragma unroll
++                        for (int k = 0; k < 4; ++k)
++                            ab += qs[b * 32 + w * 16 + u * 4 + k] * (float) (int8_t) (vv[u] >> (8 * k));
++                }
++            } else {
++                const int4 v = *(const int4*) (kq + cell * (kHD / 2) + b * 16);
++                const int vv[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++                for (int u = 0; u < 4; ++u)
++#pragma unroll
++                    for (int k = 0; k < 4; ++k) {
++                        const int by = (vv[u] >> (8 * k)) & 0xFF;
++                        const int e = b * 32 + u * 8 + k * 2;
++                        ab += qs[e] * (float) ((by & 15) - 8) + qs[e + 1] * (float) ((by >> 4) - 8);
++                    }
++            }
++            a += ab * __half2float(ks[cell * 4 + b]);
++        }
++        s = a * scale;
++    }
++    const float m = block_max<kThreads>(s, sh);
++    const float e = p < npos ? expf(s - m) : 0.f;
++    sc[j] = e;
++    const float l = block_sum<kThreads>(e, sh);
++    const int n = min(kChunkCells, npos - p0);
++    const int d = j & (kHD - 1), half = j >> 7;
++    const int k0 = half * (kChunkCells / 2), k1 = min(n, k0 + kChunkCells / 2);
++    float acc = 0.f;
++    const size_t cb = (size_t) kvh * ctx + p0;
++    for (int k = k0; k < k1; ++k) acc += sc[k] * kv_deq_one<KVQ4>(vq, vs, cb + k, d);
++    part[j] = acc;
++    __syncthreads();
++    const size_t o = (size_t) row * n_chunk + c;
++    if (half == 0) pacc[o * kHD + d] = part[d] + part[d + kHD];
++    if (j == 0) {
++        pm[o] = m;
++        pl[o] = l;
++    }
++}
+ /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> FP16 probabilities over [0, pos0 + t].
+ __global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int P, int pos0, float scale) {
+     __shared__ float sh[kThreads];
+diff --git a/tools/nemotron_h/nh_quant_test.cu b/tools/nemotron_h/nh_quant_test.cu
+new file mode 100644
+index 00000000..b6023b6a
+--- /dev/null
++++ b/tools/nemotron_h/nh_quant_test.cu
+@@ -0,0 +1,161 @@
++// tools/nemotron_h/nh_quant_test.cu - unit checks of the nh path's quantized KV cache (--kv q8_0 / q4_0) against
++// ggml-cpu's reference rounding (quantize_row_q8_0_ref / quantize_row_q4_0_ref, transcribed) and a double-precision
++// attention over the reference-dequantized cache.  Built by hand (nvcc -arch=sm_89 -O2 -I src/nemotron_h).
++#include "nh_kernels.cuh"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++using namespace nh;
++
++#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("CUDA %s at %d\n", cudaGetErrorString(e_), __LINE__); std::exit(1); } } while (0)
++
++static float h2f(__half h) { return __half2float(h); }
++
++// ggml quantize_row_q8_0_ref / q4_0_ref on one 32-block; codes in this cache's order
++static void ref_q8(const float* x, int8_t* q, __half* d_out) {
++    float amax = 0.f;
++    for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
++    const float d = amax / 127.f, id = d ? 1.0f / d : 0.0f;
++    *d_out = __float2half(d);
++    for (int i = 0; i < 32; ++i) q[i] = (int8_t) roundf(x[i] * id);
++}
++static void ref_q4(const float* x, uint8_t* q, __half* d_out) {
++    float amax = 0.f, mx = 0.f;
++    for (int i = 0; i < 32; ++i)
++        if (amax < std::fabs(x[i])) { amax = std::fabs(x[i]); mx = x[i]; }
++    const float d = mx / -8.f, id = d ? 1.0f / d : 0.0f;
++    *d_out = __float2half(d);
++    for (int i = 0; i < 16; ++i) {
++        const uint8_t a = (uint8_t) std::min(15, (int) (int8_t) (x[2 * i] * id + 8.5f));
++        const uint8_t b = (uint8_t) std::min(15, (int) (int8_t) (x[2 * i + 1] * id + 8.5f));
++        q[i] = a | (b << 4);
++    }
++}
++
++int run(int q4) {
++    const int H = 32, HKV = 2, ctx = 4096, T = 3000;   // T cells stored at once (pos0 = 0)
++    const size_t cells = (size_t) HKV * ctx, cb = q4 ? kHD / 2 : kHD;
++    std::mt19937 rng(1234 + q4);
++    std::normal_distribution<float> nd(0.f, 1.f);
++    std::vector<float> kx((size_t) T * HKV * kHD), vx(kx.size()), q((size_t) H * kHD);
++    for (size_t i = 0; i < kx.size(); ++i) {
++        kx[i] = nd(rng) * (i % 97 == 0 ? 20.f : 2.f);   // a few outliers per block, like real K
++        vx[i] = nd(rng) * 0.5f;
++    }
++    for (auto& v : q) v = nd(rng);
++    float *dk, *dv, *dq, *pacc, *pm, *pl, *out;
++    uint8_t *kq, *vq;
++    __half *ks, *vs, *deq;
++    int32_t* pos0;
++    const int n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
++    CK(cudaMalloc(&dk, kx.size() * 4)); CK(cudaMalloc(&dv, vx.size() * 4)); CK(cudaMalloc(&dq, q.size() * 4));
++    CK(cudaMalloc(&kq, cells * cb)); CK(cudaMalloc(&vq, cells * cb));
++    CK(cudaMalloc(&ks, cells * 8)); CK(cudaMalloc(&vs, cells * 8));
++    CK(cudaMalloc(&deq, (size_t) ctx * kHD * 2));
++    CK(cudaMalloc(&pacc, (size_t) H * n_chunk * kHD * 4)); CK(cudaMalloc(&pm, H * n_chunk * 4)); CK(cudaMalloc(&pl, H * n_chunk * 4));
++    CK(cudaMalloc(&out, (size_t) H * kHD * 4)); CK(cudaMalloc(&pos0, 4));
++    CK(cudaMemcpy(dk, kx.data(), kx.size() * 4, cudaMemcpyHostToDevice));
++    CK(cudaMemcpy(dv, vx.data(), vx.size() * 4, cudaMemcpyHostToDevice));
++    CK(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
++    CK(cudaMemset(pos0, 0, 4));
++    if (q4) k_kv_store_q<1><<<dim3(HKV, T), kHD>>>(dk, dv, kq, ks, vq, vs, HKV, pos0, ctx);
++    else k_kv_store_q<0><<<dim3(HKV, T), kHD>>>(dk, dv, kq, ks, vq, vs, HKV, pos0, ctx);
++    CK(cudaDeviceSynchronize());
++    std::vector<uint8_t> hkq(cells * cb), hvq(cells * cb);
++    std::vector<__half> hks(cells * 4), hvs(cells * 4);
++    CK(cudaMemcpy(hkq.data(), kq, hkq.size(), cudaMemcpyDeviceToHost));
++    CK(cudaMemcpy(hvq.data(), vq, hvq.size(), cudaMemcpyDeviceToHost));
++    CK(cudaMemcpy(hks.data(), ks, hks.size() * 2, cudaMemcpyDeviceToHost));
++    CK(cudaMemcpy(hvs.data(), vs, hvs.size() * 2, cudaMemcpyDeviceToHost));
++    // 1. codes and scales bitwise against the reference; the reference dequant kept for 2 / 3
++    long long bad = 0;
++    std::vector<float> Kd(cells * kHD, 0.f), Vd(cells * kHD, 0.f);
++    double kerr = 0, kref = 0;
++    for (int t = 0; t < T; ++t)
++        for (int h = 0; h < HKV; ++h) {
++            const size_t cell = (size_t) h * ctx + t;
++            for (int w = 0; w < 2; ++w) {
++                const float* x = (w ? vx.data() : kx.data()) + ((size_t) t * HKV + h) * kHD;
++                const uint8_t* gq = (w ? hvq.data() : hkq.data()) + cell * cb;
++                const __half* gs = (w ? hvs.data() : hks.data()) + cell * 4;
++                float* D = (w ? Vd.data() : Kd.data()) + cell * kHD;
++                for (int b = 0; b < 4; ++b) {
++                    uint8_t rq[32];
++                    __half rd;
++                    if (q4) ref_q4(x + b * 32, rq, &rd); else ref_q8(x + b * 32, (int8_t*) rq, &rd);
++                    if (std::memcmp(&rd, gs + b, 2) || std::memcmp(rq, gq + b * (cb / 4), cb / 4)) ++bad;
++                    for (int i = 0; i < 32; ++i) {
++                        const float v = q4 ? (float) (((rq[i / 2] >> (4 * (i & 1))) & 15) - 8) * h2f(rd)
++                                           : (float) (int8_t) rq[i] * h2f(rd);
++                        D[b * 32 + i] = v;
++                        if (!w) { kerr += (v - x[b * 32 + i]) * (double) (v - x[b * 32 + i]); kref += (double) x[b * 32 + i] * x[b * 32 + i]; }
++                    }
++                }
++            }
++        }
++    std::printf("[%s] store: %lld of %d blocks differ from ggml's reference (codes or scale); K rel-RMS quant error %.4f\n",
++                q4 ? "q4_0" : "q8_0", bad, T * HKV * 2 * 4, std::sqrt(kerr / kref));
++    // 2. the prompt's dequant kernel against the reference dequant (FP16 of it: bitwise)
++    long long dbad = 0;
++    std::vector<__half> hd((size_t) ctx * kHD);
++    for (int h = 0; h < HKV; ++h) {
++        if (q4) k_kv_deq<1><<<T, kHD>>>(vq, vs, (size_t) h * ctx, deq); else k_kv_deq<0><<<T, kHD>>>(vq, vs, (size_t) h * ctx, deq);
++        CK(cudaMemcpy(hd.data(), deq, (size_t) T * kHD * 2, cudaMemcpyDeviceToHost));
++        for (size_t i = 0; i < (size_t) T * kHD; ++i) {
++            const __half r = __float2half(Vd[(size_t) h * ctx * kHD + i]);
++            if (std::memcmp(&r, &hd[i], 2)) ++dbad;
++        }
++    }
++    std::printf("[%s] dequant: %lld of %d values differ\n", q4 ? "q4_0" : "q8_0", dbad, T * HKV * kHD);
++    // 3. decode attention (one query row at position T-1) against double attention over the reference dequant
++    int p = T - 1;
++    CK(cudaMemcpy(pos0, &p, 4, cudaMemcpyHostToDevice));
++    const float scale = 1.0f / std::sqrt((float) kHD);
++    const int nc = (T + kChunkCells - 1) / kChunkCells;
++    if (q4) k_attn_part_q<1><<<dim3(nc, H), kThreads>>>(dq, kq, ks, vq, vs, pos0, 0, H, HKV, ctx, scale, n_chunk, pacc, pm, pl);
++    else k_attn_part_q<0><<<dim3(nc, H), kThreads>>>(dq, kq, ks, vq, vs, pos0, 0, H, HKV, ctx, scale, n_chunk, pacc, pm, pl);
++    k_attn_merge<<<H, kHD>>>(pacc, pm, pl, pos0, 0, H, n_chunk, out);
++    std::vector<float> go((size_t) H * kHD);
++    CK(cudaMemcpy(go.data(), out, go.size() * 4, cudaMemcpyDeviceToHost));
++    double maxrel = 0, maxrel_x = 0;
++    for (int h = 0; h < H; ++h) {
++        const int kvh = h / (H / HKV);
++        for (int pass = 0; pass < 2; ++pass) {   // 0: over the dequantized cache; 1: over the exact fp32 K / V
++            std::vector<double> s(T);
++            double mx = -1e300;
++            for (int c = 0; c < T; ++c) {
++                double a = 0;
++                for (int i = 0; i < kHD; ++i) {
++                    const double kv = pass ? kx[((size_t) c * HKV + kvh) * kHD + i] : Kd[((size_t) kvh * ctx + c) * kHD + i];
++                    a += (double) q[(size_t) h * kHD + i] * kv;
++                }
++                s[c] = a * scale;
++                mx = std::max(mx, s[c]);
++            }
++            double den = 0;
++            for (int c = 0; c < T; ++c) den += (s[c] = std::exp(s[c] - mx));
++            double num2 = 0, err2 = 0;
++            for (int i = 0; i < kHD; ++i) {
++                double o = 0;
++                for (int c = 0; c < T; ++c)
++                    o += s[c] * (pass ? vx[((size_t) c * HKV + kvh) * kHD + i] : Vd[((size_t) kvh * ctx + c) * kHD + i]);
++                o /= den;
++                num2 += o * o;
++                err2 += (o - go[(size_t) h * kHD + i]) * (o - go[(size_t) h * kHD + i]);
++            }
++            (pass ? maxrel_x : maxrel) = std::max(pass ? maxrel_x : maxrel, std::sqrt(err2 / num2));
++        }
++    }
++    std::printf("[%s] decode attention: max rel-RMS vs double over the dequantized cache %.2e (kernel arithmetic); vs "
++                "exact fp32 K/V %.2e (quantization)\n", q4 ? "q4_0" : "q8_0", maxrel, maxrel_x);
++    const bool ok = bad == 0 && dbad == 0 && maxrel < 1e-5;
++    std::printf("[%s] %s\n", q4 ? "q4_0" : "q8_0", ok ? "PASS" : "FAIL");
++    return ok ? 0 : 1;
++}
++
++int main() { return run(0) | run(1); }

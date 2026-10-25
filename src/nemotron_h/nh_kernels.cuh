@@ -162,6 +162,11 @@ __global__ void k_to_f16(const float* x, __half* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2half(x[i]);
 }
+/// x *= s in place (a native NVFP4 matrix's per-tensor .scale on its FP32 output).
+__global__ void k_scale_f32(float* x, int64_t n, float s) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= s;
+}
 /// x = relu(x)^2 in place (the shared expert's hidden).
 __global__ void k_relu2(float* x, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -342,6 +347,126 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
         den += w * pl[o];
     }
     out[((size_t) t * H + h) * kHD + d] = num / den;
+}
+// ---- the quantized KV cache (--kv q8_0 / q4_0; fp16 stays the default and the kernels above).  A cell-head row of
+// 128 values is 4 blocks of 32, each with an FP16 scale (ggml's Q8_0 / Q4_0 rounding): codes [kvh][ctx][128 B | 64 B]
+// and scales [kvh][ctx][4].  Q4_0's codes: element e of a row in byte e / 2, low nibble for even e (not ggml's
+// split-half order; only these kernels read it).  KVQ4: 0 = q8_0, 1 = q4_0.
+template <int KVQ4>
+__device__ __forceinline__ void kv_quant_one(float x, int i, uint8_t* q, __half* s, size_t cell) {
+    const int lane = i & 31;
+    if (!KVQ4) {
+        float amax = fabsf(x);
+        for (int m = 16; m > 0; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+        const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        q[cell * kHD + i] = (uint8_t) (int8_t) roundf(__fmul_rn(x, id));
+        if (lane == 0) s[cell * 4 + i / 32] = __float2half(d);
+    } else {
+        // ggml quantize_row_q4_0_ref: the value of largest magnitude (first on ties), d = max / -8
+        float amax = fabsf(x), mx = x;
+        int at = lane;
+        for (int m = 16; m > 0; m >>= 1) {
+            const float oa = __shfl_xor_sync(0xffffffffu, amax, m), om = __shfl_xor_sync(0xffffffffu, mx, m);
+            const int oat = __shfl_xor_sync(0xffffffffu, at, m);
+            if (oa > amax || (oa == amax && oat < at)) { amax = oa; mx = om; at = oat; }
+        }
+        const float d = mx / -8.f, id = d != 0.f ? 1.f / d : 0.f;
+        const int qi = min(15, (int) (int8_t) (__fmul_rn(x, id) + 8.5f));   // no FMA: ggml-cpu's rounding
+        const int hi = __shfl_down_sync(0xffffffffu, qi, 1);
+        if ((lane & 1) == 0) q[cell * (kHD / 2) + i / 2] = (uint8_t) (qi | (hi << 4));
+        if (lane == 0) s[cell * 4 + i / 32] = __float2half(d);
+    }
+}
+/// k_kv_store for the quantized cache: grid (HKV, T), block HD.
+template <int KVQ4>
+__global__ void k_kv_store_q(const float* kx, const float* vx, uint8_t* kq, __half* ks, uint8_t* vq, __half* vs,
+                             int HKV, const int32_t* pos0, int ctx) {
+    const int kh = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const size_t src = ((size_t) t * HKV + kh) * kHD + i, cell = (size_t) kh * ctx + *pos0 + t;
+    kv_quant_one<KVQ4>(kx[src], i, kq, ks, cell);
+    kv_quant_one<KVQ4>(vx[src], i, vq, vs, cell);
+}
+template <int KVQ4>
+__device__ __forceinline__ float kv_deq_one(const uint8_t* q, const __half* s, size_t cell, int i) {
+    const float d = __half2float(s[cell * 4 + i / 32]);
+    if (!KVQ4) return (float) (int8_t) q[cell * kHD + i] * d;
+    const uint8_t b = q[cell * (kHD / 2) + i / 2];
+    return (float) ((int) ((i & 1) ? (b >> 4) : (b & 15)) - 8) * d;
+}
+/// n cells from cell0 of the quantized cache -> FP16 rows [n][HD] (the prompt's GEMMs).  grid n, block HD.
+template <int KVQ4>
+__global__ void k_kv_deq(const uint8_t* q, const __half* s, size_t cell0, __half* out) {
+    const size_t c = blockIdx.x;
+    out[c * kHD + threadIdx.x] = __float2half(kv_deq_one<KVQ4>(q, s, cell0 + c, threadIdx.x));
+}
+/// k_attn_part over the quantized cache (the same chunking, softmax and merge; only the K / V reads differ).
+template <int KVQ4>
+__global__ void k_attn_part_q(const float* q, const uint8_t* kq, const __half* ks, const uint8_t* vq, const __half* vs,
+                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
+                              float* pacc, float* pm, float* pl) {
+    __shared__ float qs[kHD], sc[kChunkCells], sh[kThreads], part[kThreads];
+    const int c = blockIdx.x, row = blockIdx.y;
+    const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+    const int npos = *pos0 + t + 1;
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+    const int j = threadIdx.x;
+    if (j < kHD) qs[j] = q[((size_t) t * H + h) * kHD + j];
+    __syncthreads();
+    const int p = p0 + j;
+    float s = -INFINITY;
+    if (p < npos) {
+        const size_t cell = (size_t) kvh * ctx + p;
+        float a = 0.f;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            float ab = 0.f;
+            if (!KVQ4) {
+                const int4* kp = (const int4*) (kq + cell * kHD + b * 32);
+#pragma unroll
+                for (int w = 0; w < 2; ++w) {
+                    const int4 v = kp[w];
+                    const int vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int u = 0; u < 4; ++u)
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            ab += qs[b * 32 + w * 16 + u * 4 + k] * (float) (int8_t) (vv[u] >> (8 * k));
+                }
+            } else {
+                const int4 v = *(const int4*) (kq + cell * (kHD / 2) + b * 16);
+                const int vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int u = 0; u < 4; ++u)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int by = (vv[u] >> (8 * k)) & 0xFF;
+                        const int e = b * 32 + u * 8 + k * 2;
+                        ab += qs[e] * (float) ((by & 15) - 8) + qs[e + 1] * (float) ((by >> 4) - 8);
+                    }
+            }
+            a += ab * __half2float(ks[cell * 4 + b]);
+        }
+        s = a * scale;
+    }
+    const float m = block_max<kThreads>(s, sh);
+    const float e = p < npos ? expf(s - m) : 0.f;
+    sc[j] = e;
+    const float l = block_sum<kThreads>(e, sh);
+    const int n = min(kChunkCells, npos - p0);
+    const int d = j & (kHD - 1), half = j >> 7;
+    const int k0 = half * (kChunkCells / 2), k1 = min(n, k0 + kChunkCells / 2);
+    float acc = 0.f;
+    const size_t cb = (size_t) kvh * ctx + p0;
+    for (int k = k0; k < k1; ++k) acc += sc[k] * kv_deq_one<KVQ4>(vq, vs, cb + k, d);
+    part[j] = acc;
+    __syncthreads();
+    const size_t o = (size_t) row * n_chunk + c;
+    if (half == 0) pacc[o * kHD + d] = part[d] + part[d + kHD];
+    if (j == 0) {
+        pm[o] = m;
+        pl[o] = l;
+    }
 }
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> FP16 probabilities over [0, pos0 + t].
 __global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int P, int pos0, float scale) {

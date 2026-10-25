@@ -27,8 +27,11 @@
 #include "strata/nemotron_h/cpu_experts.hpp"
 #include "strata/nemotron_h/engine.hpp"
 #include "strata/prefill/gemm.hpp"
+#include "strata/nemotron_h/slot_plan.hpp"
 
 #include "nh_kernels.cuh"
+#include "ggml.h"   // nvfp4_check: ggml-cpu's NVFP4 to_float
+#include "nh_dflash.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -45,6 +48,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -90,7 +94,13 @@ struct Mat {
     const uint8_t* d = nullptr;   // device, GGUF blocks
     int type = -1;
     int n_in = 0, n_out = 0;
+    float s2 = 1.f;               // native NVFP4 (type 40, --nvfp4 native): the per-tensor .scale, on the output
 };
+
+// --nvfp4 native: NVFP4 matrices stay NVFP4 in VRAM (4.5 bits a weight; decode on iq_kernels' NVFP4 MMVQ, a prompt
+// chunk on its FP16 dequant + the FP16 GEMM, the .scale on the FP32 output as llama.cpp's build_lora_mm does).
+// Off (default): the Q8_0 transcode below.
+bool g_nvfp4_native = false;
 
 enum class Kind { Mamba, Attn, Moe };
 
@@ -108,6 +118,9 @@ struct Moe {
     strata::nemotron_h::CpuFmt fmt;
     uint8_t* slots = nullptr;                          // n_slots blobs, `stride` apart
     int n_slots = 0;
+    // per-layer geometry (Bolt varies FF/E across MoE layers; Super-VL is uniform)
+    int layer_ff = 0;      // expert FF width for this layer
+    int layer_e = 0;       // expert count for this layer
 };
 
 struct Layer {
@@ -201,6 +214,140 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
 
 const strata::MetaValue* meta(const strata::GgufModel& gm, const std::string& key) { return gm.meta().get(key); }
 
+// ---- NVFP4 -> Q8_0 at load (the native MMVQ has no NVFP4 path).  Bolt's 24GB QAT file stores the Mamba in/out
+// projections as NVFP4 (64-value blocks: four UE4M3 scales of 16 values, E2M1 codes) with a per-tensor F32 `.scale`
+// that llama.cpp multiplies into the matmul's output (build_lora_mm's w_s).  Each 32-value Q8_0 block takes the exact
+// dequantized values (times that scale) rounded to int8 against the block's max: the usual Q8_0 error, ~2x the
+// bytes of NVFP4 (8.5 vs 4.5 bits a weight).
+constexpr int kTypeNvfp4 = 40, kTypeQ8_0 = 8;
+float ue4m3_to_f32(uint8_t x) {   // ggml_ue4m3_to_fp32, including its 0.5
+    if (x == 0 || x == 0x7F) return 0.f;
+    const int e = (x >> 3) & 0xF, mt = x & 0x7;
+    const float raw = e == 0 ? std::ldexp((float) mt, -9) : std::ldexp(1.f + (float) mt / 8.f, e - 7);
+    return raw * 0.5f;
+}
+std::vector<uint8_t> nvfp4_to_q8_0(const uint8_t* src, int64_t n_in, int64_t n_out, float scale2) {
+    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};   // kvalues_mxfp4
+    const int64_t nb4 = n_in / 64, nb8 = n_in / 32;
+    std::vector<uint8_t> out((size_t) (n_out * nb8 * 34));
+    auto rows = [&](int64_t r0, int64_t r1) {
+        float v[64];
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint8_t* rb = src + (size_t) (r * nb4 * 36);
+            uint8_t* ob = out.data() + (size_t) (r * nb8 * 34);
+            for (int64_t b = 0; b < nb4; ++b) {
+                const uint8_t* blk = rb + b * 36;   // d[4], qs[32]
+                for (int s = 0; s < 4; ++s) {
+                    const float d = ue4m3_to_f32(blk[s]) * scale2;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t q = blk[4 + s * 8 + j];
+                        v[s * 16 + j] = kv[q & 0x0F] * d;
+                        v[s * 16 + j + 8] = kv[q >> 4] * d;
+                    }
+                }
+                for (int h = 0; h < 2; ++h) {
+                    const float* x = v + 32 * h;
+                    float amax = 0.f;
+                    for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
+                    const float dq = amax / 127.f, id = dq != 0.f ? 1.f / dq : 0.f;
+                    uint8_t* q8 = ob + (size_t) ((2 * b + h) * 34);
+                    const __half hd = __float2half(dq);
+                    std::memcpy(q8, &hd, 2);
+                    for (int i = 0; i < 32; ++i) q8[2 + i] = (uint8_t) (int8_t) std::lrintf(x[i] * id);
+                }
+            }
+        }
+    };
+    const int nt = (int) std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> ts;
+    for (int t = 0; t < nt; ++t) ts.emplace_back(rows, n_out * t / nt, n_out * (t + 1) / nt);
+    for (auto& t : ts) t.join();
+    return out;
+}
+
+// STRATA_NH_NVFP4_CHECK=1 (--nvfp4 native): each NVFP4 matrix checked at load on 256 sampled rows against ggml-cpu's
+// own to_float (dequantize_row_nvfp4): (1) iq_dequant_f32 bitwise, (2) iq_dequant_f16 (the prompt's) bitwise against
+// FP16 of it, (3) the decode MMVQ (+ .scale) against a double dot of ggml's weights with the dequantized q8_1
+// activation, beside the same for the Q8_0 transcode (what --nvfp4 q8 runs).  Any (1)/(2) mismatch or a (3) rel-RMS
+// above 1e-5 exits.
+void nvfp4_check(const std::string& name, const uint8_t* src, const uint8_t* d, int n_in, int n_out, float scale2) {
+    static cudaStream_t cs = [] { cudaStream_t c; CK(cudaStreamCreate(&c)); return c; }();
+    const ggml_type_traits* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
+    const size_t rb = (size_t) n_in / 64 * 36;
+    if (tr->blck_size != 64 || tr->type_size != 36) { std::fprintf(stderr, "nvfp4 check: ggml's block is not 64/36\n"); std::exit(1); }
+    const int nr = std::min(256, n_out);
+    std::vector<int> rows((size_t) nr);
+    for (int i = 0; i < nr; ++i) rows[(size_t) i] = (int) ((int64_t) i * n_out / nr);
+    std::vector<float> ref((size_t) n_in), g32((size_t) n_in);
+    std::vector<__half> g16((size_t) n_in);
+    float* d32 = nullptr;
+    __half* d16 = nullptr;
+    CK(cudaMalloc(&d32, (size_t) n_in * 4));
+    CK(cudaMalloc(&d16, (size_t) n_in * 2));
+    // the activation: a fixed random row, its q8_1 image (the engine's quantizer) and that image dequantized
+    std::mt19937 rng(77);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x((size_t) n_in), xd((size_t) n_in);
+    for (auto& v : x) v = nd(rng);
+    const size_t qb = K::native_q8_1_bytes(n_in, 1);
+    std::vector<uint8_t> hq(qb);
+    float *dx = nullptr, *dy = nullptr, *dy8 = nullptr;
+    void* dq = nullptr;
+    CK(cudaMalloc(&dx, (size_t) n_in * 4));
+    CK(cudaMalloc(&dq, qb));
+    CK(cudaMalloc(&dy, (size_t) n_out * 4));
+    CK(cudaMalloc(&dy8, (size_t) n_out * 4));
+    CK(cudaMemcpy(dx, x.data(), (size_t) n_in * 4, cudaMemcpyHostToDevice));
+    K::native_quantize_q8_1(dx, dq, n_in, 1, cs);
+    CK(cudaMemcpy(hq.data(), dq, qb, cudaMemcpyDeviceToHost));
+    for (int b = 0; b < n_in / 32; ++b) {
+        const uint8_t* blk = hq.data() + (size_t) b * 36;
+        uint16_t dh;
+        std::memcpy(&dh, blk, 2);
+        const float db = f16_to_f32(dh);
+        for (int i = 0; i < 32; ++i) xd[(size_t) b * 32 + i] = (float) (int8_t) blk[4 + i] * db;
+    }
+    K::iq_mmvq(kTypeNvfp4, d, dq, dy, n_in, n_out, 1, cs);
+    // the transcode's result on the same activation (scale folded into the Q8_0 rows)
+    const std::vector<uint8_t> q8 = nvfp4_to_q8_0(src, n_in, n_out, scale2);
+    uint8_t* dw8 = nullptr;
+    CK(cudaMalloc(&dw8, q8.size() + kTail));
+    CK(cudaMemcpy(dw8, q8.data(), q8.size(), cudaMemcpyHostToDevice));
+    K::native_mmvq(kTypeQ8_0, dw8, dq, dy8, n_in, n_out, 1, cs);
+    std::vector<float> y((size_t) n_out), y8((size_t) n_out);
+    CK(cudaStreamSynchronize(cs));
+    CK(cudaMemcpy(y.data(), dy, (size_t) n_out * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(y8.data(), dy8, (size_t) n_out * 4, cudaMemcpyDeviceToHost));
+    long long bad32 = 0, bad16 = 0;
+    double e2 = 0, e2q8 = 0, r2 = 0;
+    for (int r : rows) {
+        tr->to_float(src + (size_t) r * rb, ref.data(), n_in);
+        K::iq_dequant_f32(kTypeNvfp4, d + (size_t) r * rb, n_in, d32, cs);
+        K::iq_dequant_f16(kTypeNvfp4, d + (size_t) r * rb, n_in, (uint16_t*) d16, cs);
+        CK(cudaStreamSynchronize(cs));
+        CK(cudaMemcpy(g32.data(), d32, (size_t) n_in * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g16.data(), d16, (size_t) n_in * 2, cudaMemcpyDeviceToHost));
+        double dot = 0;
+        for (int i = 0; i < n_in; ++i) {
+            if (std::memcmp(&ref[(size_t) i], &g32[(size_t) i], 4)) ++bad32;
+            const __half h = __float2half(ref[(size_t) i]);
+            if (std::memcmp(&h, &g16[(size_t) i], 2)) ++bad16;
+            dot += (double) ref[(size_t) i] * xd[(size_t) i];
+        }
+        dot *= scale2;
+        const double yg = (double) y[(size_t) r] * scale2;   // the engine scales the MMVQ's output by s2
+        e2 += (yg - dot) * (yg - dot);
+        e2q8 += ((double) y8[(size_t) r] - dot) * ((double) y8[(size_t) r] - dot);
+        r2 += dot * dot;
+    }
+    const double rel = std::sqrt(e2 / std::max(r2, 1e-300)), relq8 = std::sqrt(e2q8 / std::max(r2, 1e-300));
+    std::fprintf(stderr, "strata-nh: nvfp4 check %s [%d x %d, scale %g]: f32 dequant %lld / f16 dequant %lld of %lld "
+                 "values differ from ggml to_float; MMVQ rel-RMS %.2e (the Q8_0 transcode: %.2e)\n", name.c_str(), n_out,
+                 n_in, scale2, bad32, bad16, (long long) nr * n_in, rel, relq8);
+    CK(cudaFree(d32)); CK(cudaFree(d16)); CK(cudaFree(dx)); CK(cudaFree(dq)); CK(cudaFree(dy)); CK(cudaFree(dy8)); CK(cudaFree(dw8));
+    if (bad32 || bad16 || !(rel < 1e-5)) { std::fprintf(stderr, "strata-nh: nvfp4 check FAILED on %s\n", name.c_str()); std::exit(1); }
+}
+
 bool load(const std::string& path, Model& m, std::string& err) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
@@ -215,6 +362,23 @@ bool load(const std::string& path, Model& m, std::string& err) {
         const strata::MetaValue* v = meta(gm, p + k);
         return v ? v->num() : dflt;
     };
+    // A key that is a scalar (Super-VL) or a per-sublayer array (Bolt: expert_used_count, expert_feed_forward_length
+    // are arrays of 88 with 0 on the non-MoE sublayers).  Returns the one non-zero value; `mixed` is set when the
+    // array's non-zero entries differ.  The reader keeps only an array's first 64 items, so the per-layer widths are
+    // taken from the tensors below, never from these arrays.
+    auto uniform_num = [&](const std::string& k, double dflt, bool& mixed) -> int {
+        mixed = false;
+        const strata::MetaValue* v = meta(gm, p + k);
+        if (!v) return (int) dflt;
+        if (v->type != strata::MetaType::ARRAY) return (int) v->num();
+        int val = 0;
+        for (const auto& it : v->items) {
+            if (!it.is_num() || it.num() == 0) continue;
+            if (val == 0) val = (int) it.num();
+            else if ((int) it.num() != val) mixed = true;
+        }
+        return val ? val : (int) dflt;
+    };
     Geo& g = m.g;
     g.n_all = (int) num("block_count", 0);
     const int nextn = (int) num("nextn_predict_layers", 0);
@@ -223,9 +387,16 @@ bool load(const std::string& path, Model& m, std::string& err) {
     g.V = (int) num("vocab_size", 0);
     g.H = (int) num("attention.head_count", 0);
     g.E = (int) num("expert_count", 0);
-    g.top_k = (int) num("expert_used_count", 0);
-    g.FF = (int) num("expert_feed_forward_length", 0);
-    g.FS = (int) num("expert_shared_feed_forward_length", 0);
+    bool mixed_k = false, mixed_ff = false, mixed_fs = false;
+    g.top_k = uniform_num("expert_used_count", 0, mixed_k);
+    g.FF = uniform_num("expert_feed_forward_length", 0, mixed_ff);   // a first guess: the max over the tensors below
+    g.FS = uniform_num("expert_shared_feed_forward_length", 0, mixed_fs);
+    if (mixed_k || mixed_fs) {
+        // the router's top-k and the shared expert's width are one value in every buffer and kernel of this driver
+        err = mixed_k ? "expert_used_count differs between MoE layers, which this driver does not take (one top-k)"
+                      : "expert_shared_feed_forward_length differs between MoE layers, which this driver does not take";
+        return false;
+    }
     g.LAT = (int) num("moe_latent_size", 0);
     g.w_norm = num("expert_weights_norm", 1) != 0;
     g.w_scale = (float) num("expert_weights_scale", 1.0);
@@ -252,8 +423,9 @@ bool load(const std::string& path, Model& m, std::string& err) {
     // a sublayer's kind from its tensors (the per-layer arrays head_count_kv / feed_forward_length say the same, but the
     // reader keeps only an array's first 64 entries: there are 88 sublayers)
     auto has = [&](int64_t l, const char* s) { return gm.find("blk." + std::to_string(l) + "." + s) != nullptr; };
-    uint64_t bytes = 0;
-    auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
+    uint64_t bytes = 0, nvfp4_bytes = 0;
+    int nvfp4_mats = 0;
+    auto find =[&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
         const strata::TensorInfo* t = gm.find(name, &s);
         if (!t) {
             std::fprintf(stderr, "strata-nh: missing %s\n", name.c_str());
@@ -274,6 +446,59 @@ bool load(const std::string& path, Model& m, std::string& err) {
         w.type = (int) t->type;
         w.n_in = (int) t->shape[0];
         w.n_out = (int) t->shape[1];
+        // a per-tensor `.scale` (NVFP4's second-level scale) is folded into the weights; on any other type it would
+        // be silently dropped, so it is refused
+        const std::string base = name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0
+                                     ? name.substr(0, name.size() - 7) : name;
+        size_t ss = 0;
+        const strata::TensorInfo* ts = gm.find(base + ".scale", &ss);
+        float scale2 = 1.f;
+        if (ts) {
+            if (ts->elements() != 1 || ts->type != 0) {
+                std::fprintf(stderr, "strata-nh: %s.scale is not one F32 value\n", base.c_str());
+                std::exit(1);
+            }
+            std::memcpy(&scale2, gm.shard(ss).tensor_data(*ts), 4);
+            if (w.type != kTypeNvfp4) {
+                std::fprintf(stderr, "strata-nh: %s has a .scale on a %s matrix, which this driver does not apply\n",
+                             name.c_str(), t->type_name());
+                std::exit(1);
+            }
+        }
+        if (w.type == kTypeNvfp4 && g_nvfp4_native) {
+            if (w.n_in % 256) {   // iq_dequant_f16 takes whole 256-value superblocks
+                std::fprintf(stderr, "strata-nh: %s is NVFP4 with a row of %d (not whole 256s)\n", name.c_str(), w.n_in);
+                std::exit(1);
+            }
+            const uint64_t nb = strata::tensor_payload_bytes(*t);
+            uint8_t* d = nullptr;
+            CK(cudaMalloc(&d, nb + kTail));
+            CK(cudaMemset(d + nb, 0, kTail));
+            CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+            if (std::getenv("STRATA_NH_NVFP4_CHECK")) nvfp4_check(name, gm.shard(s).tensor_data(*t), d, w.n_in, w.n_out, scale2);
+            bytes += nb;
+            ++nvfp4_mats;
+            nvfp4_bytes += nb;
+            w.d = d;
+            w.s2 = scale2;
+            return w;
+        }
+        if (w.type == kTypeNvfp4) {
+            if (w.n_in % 64) {
+                std::fprintf(stderr, "strata-nh: %s is NVFP4 with a row of %d (not whole 64-blocks)\n", name.c_str(), w.n_in);
+                std::exit(1);
+            }
+            const std::vector<uint8_t> q = nvfp4_to_q8_0(gm.shard(s).tensor_data(*t), w.n_in, w.n_out, scale2);
+            uint8_t* d = nullptr;
+            CK(cudaMalloc(&d, q.size()));
+            CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
+            bytes += q.size();
+            ++nvfp4_mats;
+            nvfp4_bytes += q.size();
+            w.type = kTypeQ8_0;
+            w.d = d;
+            return w;
+        }
         if (!K::native_mmvq_supported(w.type)) {
             std::fprintf(stderr, "strata-nh: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
             std::exit(1);
@@ -288,7 +513,7 @@ bool load(const std::string& path, Model& m, std::string& err) {
     };
     auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
     auto load_moe = [&](int64_t l, Moe& y) -> bool {
-        y.router = f32(L(l, "ffn_gate_inp.weight"));
+        y.router = f32(L(l, "ffn_gate_inp.weight"));   // shapes checked against the experts' below
         y.bias = f32(L(l, "exp_probs_b.bias"));
         y.lat_down = mat(L(l, "ffn_latent_down.weight"));
         y.lat_up = mat(L(l, "ffn_latent_up.weight"));
@@ -297,23 +522,41 @@ bool load(const std::string& path, Model& m, std::string& err) {
         size_t su = 0, sd = 0;
         const strata::TensorInfo* tu = find(L(l, "ffn_up_exps.weight"), su);
         const strata::TensorInfo* td = find(L(l, "ffn_down_exps.weight"), sd);
-        if ((int) tu->shape[0] != g.LAT || (int) tu->shape[1] != g.FF || (int) td->shape[0] != g.FF ||
-            (int) td->shape[1] != g.LAT || (int) tu->shape[2] != g.E || (int) td->shape[2] != g.E) {
-            err = L(l, "expert tensors have an unexpected shape");
+        // this layer's own geometry, from its tensors (Bolt: 240-496 experts and FF 1536-2560 by layer; Super-VL
+        // is uniform).  up [LAT][FF][E], down [FF][LAT][E], router [N][E], bias [E].
+        y.layer_ff = (int) tu->shape[1];
+        y.layer_e = (int) tu->shape[2];
+        size_t sr = 0, sb = 0;
+        const strata::TensorInfo* tr = find(L(l, "ffn_gate_inp.weight"), sr);
+        const strata::TensorInfo* tb = find(L(l, "exp_probs_b.bias"), sb);
+        char why[256];
+        std::snprintf(why, sizeof why, "up %lldx%lldx%lld, down %lldx%lldx%lld, router %lldx%lld, bias %lld; latent %d",
+                      (long long) tu->shape[0], (long long) tu->shape[1], (long long) tu->shape[2],
+                      (long long) td->shape[0], (long long) td->shape[1], (long long) td->shape[2],
+                      (long long) tr->shape[0], (long long) tr->shape[1], (long long) tb->shape[0], g.LAT);
+        if ((int) tu->shape[0] != g.LAT || (int) td->shape[1] != g.LAT || (int) td->shape[0] != y.layer_ff ||
+            (int) td->shape[2] != y.layer_e || (int) tr->shape[0] != g.N || (int) tr->shape[1] != y.layer_e ||
+            (int) tb->shape[0] != y.layer_e) {
+            err = L(l, "expert tensors have inconsistent shapes: ") + why;
             return false;
         }
-        if (!K::native_expert_ungated_supported((int) tu->type, (int) td->type, g.LAT, g.FF)) {
+        if (y.layer_e < g.top_k || y.layer_e > 512 || y.layer_ff <= 0 || y.layer_ff % 32) {
+            // k_route takes <= 512 experts (one block); the block sizes are checked by the expert kernels below
+            err = L(l, "expert geometry this driver does not take (<= 512 experts, >= top-k, FF a multiple of 32): ") + why;
+            return false;
+        }
+        if (!K::native_expert_ungated_supported((int) tu->type, (int) td->type, g.LAT, y.layer_ff)) {
             err = L(l, "experts are ") + tu->type_name() + "/" + td->type_name() +
                   ", which the native expert kernels do not take";
             return false;
         }
-        y.L = K::native_expert_layout_ungated((int) tu->type, (int) td->type, g.LAT, g.FF);
+        y.L = K::native_expert_layout_ungated((int) tu->type, (int) td->type, g.LAT, y.layer_ff);
         y.stride = (y.L.bytes + 255) / 256 * 256;
-        y.up_bytes = (size_t) g.FF * y.L.gu_row;
+        y.up_bytes = (size_t) y.layer_ff * y.L.gu_row;
         y.d_bytes = (size_t) g.LAT * y.L.d_row;
         y.src_up = gm.shard(su).tensor_data(*tu);
         y.src_down = gm.shard(sd).tensor_data(*td);
-        if (!strata::nemotron_h::cpu_fmt((int) tu->type, (int) td->type, g.LAT, g.FF, y.fmt, err)) return false;
+        if (!strata::nemotron_h::cpu_fmt((int) tu->type, (int) td->type, g.LAT, y.layer_ff, y.fmt, err)) return false;
         if (y.fmt.up_row != y.L.gu_row || y.fmt.d_row != y.L.d_row) {
             err = "the CPU and GPU expert row sizes differ";
             return false;
@@ -377,6 +620,29 @@ bool load(const std::string& path, Model& m, std::string& err) {
         m.mtp_moe.norm = m.mtp_post_norm;
         if (!load_moe(l, m.mtp_moe.moe)) return false;
     }
+    {
+        // every buffer sized by g.E / g.FF (router logits, histograms, the slot tables, the expert scratch, the
+        // prompt GEMM's up rows) takes the widest layer; each layer computes with its own layer_e / layer_ff
+        int e_max = 0, e_min = 1 << 30, ff_max = 0, ff_min = 1 << 30;
+        auto take = [&](const Moe& y) {
+            e_max = std::max(e_max, y.layer_e); e_min = std::min(e_min, y.layer_e);
+            ff_max = std::max(ff_max, y.layer_ff); ff_min = std::min(ff_min, y.layer_ff);
+        };
+        for (const Layer& y : m.layers)
+            if (y.kind == Kind::Moe) take(y.moe);
+        if (m.has_mtp) take(m.mtp_moe.moe);
+        if (e_max == 0) { err = "no MoE layer"; return false; }
+        if (e_max > g.E && g.E != 0) std::fprintf(stderr, "strata-nh: expert_count %d < a layer's %d experts: using %d\n", g.E, e_max, e_max);
+        g.E = std::max(g.E, e_max);
+        g.FF = ff_max;
+        if (e_min != e_max || ff_min != ff_max || mixed_ff)
+            std::fprintf(stderr, "strata-nh: per-layer experts: %d-%d experts, FF %d-%d (buffers sized for %d / %d)\n",
+                         e_min, e_max, ff_min, ff_max, g.E, g.FF);
+        if (nvfp4_mats)
+            std::fprintf(stderr, g_nvfp4_native ? "strata-nh: %d NVFP4 matrices kept native (%.2f GiB in VRAM, --nvfp4 native)\n"
+                                                : "strata-nh: %d NVFP4 matrices transcoded to Q8_0 (%.2f GiB in VRAM; no native NVFP4 MMVQ)\n",
+                         nvfp4_mats, (double) nvfp4_bytes / (1 << 30));
+    }
     m.out_norm = f32("output_norm.weight");
     {
         size_t s = 0;
@@ -396,6 +662,301 @@ bool load(const std::string& path, Model& m, std::string& err) {
     std::fprintf(stderr, "strata-nh: %s: %d sublayers (%d Mamba-2, %d attention, %d MoE)%s, %.2f GiB of dense weights on "
                  "the GPU in %.1f s (the routed experts stay in the mapped file)\n", path.c_str(), g.n_layers, m.n_mamba,
                  m.n_attn, m.n_moe, m.has_mtp ? " + the MTP block" : "", (double) bytes / (1 << 30), ms_since(t0) / 1000.0);
+    return true;
+}
+
+// ------------------------------------------------------------------------------------------------ the DFlash drafter
+// Nemotron 3.5 Bolt's `dflash-*.gguf` (architecture `dflash` + `lilicorr.*`): upstream llama.cpp's model
+// (src/models/dflash.cpp, common/speculative.cpp), re-done on this engine's kernels.
+//   * context: the target's residual stream at the input of sublayers target_layers[k] (6 x 4096) -> fc -> RMS norm
+//     (enc.output_norm) = g; per draft layer K = rope(k_norm(wk g)), V = wv g into a sliding-window (1024) ring;
+//   * draft: the block [last token, MASK x 7] at positions pos .. pos+7 through 5 layers, each with the grouped
+//     dynamic 2-tap convolutions (attn_conv / ffn_conv: in on the normed input, out on the sublayer's output), a
+//     non-causal attention with sinks over [the window's context | the block], a SwiGLU FFN; output_norm, the
+//     target's head;
+//   * LiLiCorr: top-8 candidates of each of the 7 draft positions (nodes = 7 x 8) scored by a 2-layer transformer
+//     over the nodes (token, draft-hidden, logit features, slot/rank embeddings) into pairwise transition scores;
+//     the draft is the greedy walk over that lattice from the anchor (g of the last committed position).
+// Matrices: NVFP4 (with .scale) stays NVFP4 under --nvfp4 native (the same MMVQ / dequant-GEMM path as the
+// target's), else NVFP4 and BF16 -> Q8_0 at load (the native MMVQ / GEMM take Q8_0); LiLiCorr's F32 matrices
+// stay F32 (f32mm).
+std::vector<uint8_t> f32_to_q8_0(const float* x, int64_t n_in, int64_t n_out) {
+    const int64_t nb = n_in / 32;
+    std::vector<uint8_t> out((size_t) (n_out * nb * 34));
+    for (int64_t r = 0; r < n_out; ++r)
+        for (int64_t b = 0; b < nb; ++b) {
+            const float* v = x + r * n_in + b * 32;
+            float amax = 0.f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
+            const float dq = amax / 127.f, id = dq != 0.f ? 1.f / dq : 0.f;
+            uint8_t* q8 = out.data() + (size_t) ((r * nb + b) * 34);
+            const __half hd = __float2half(dq);
+            std::memcpy(q8, &hd, 2);
+            for (int i = 0; i < 32; ++i) q8[2 + i] = (uint8_t) (int8_t) std::lrintf(v[i] * id);
+        }
+    return out;
+}
+
+struct DfLayer {
+    const float *attn_norm, *ffn_norm, *q_norm, *k_norm, *sinks, *attn_cbase, *ffn_cbase;
+    Mat wq, wk, wv, wo, attn_conv, ffn_conv, gate, up, down;
+};
+struct LcLayer {
+    const float *attn_norm, *mlp_norm, *in_proj, *in_proj_b, *out_b, *mlp0_b, *mlp2_b;
+    Mat out_proj, mlp0, mlp2;
+};
+struct Dflash {
+    int n_layers = 0, N = 0, H = 0, HKV = 0, FF = 0, block = 8, conv_k = 2, conv_g = 16, window = 1024, mask = 0;
+    float eps = 1e-6f, rope_base = 10000.f;
+    std::vector<int> taps;          // target sublayers whose input is tapped (fc's input order)
+    std::vector<Mat> fc;            // fc split by tap: [k] = fc's columns k*N .. (k+1)*N
+    const float *enc_norm = nullptr, *out_norm = nullptr;
+    std::vector<DfLayer> L;
+    // LiLiCorr
+    int hidden = 0, topk = 0, heads = 0, lc_layers = 0, fdim = 0, mlp = 0;
+    float vec_eps = 1e-4f, logit_scale = 1.f;
+    Mat token_proj, pass_proj, ctx_proj;
+    const float *token_b, *pass_b, *ctx_b, *fnorm_w, *fnorm_b, *f1_w, *f1_b, *f3_w, *f3_b, *slot_e, *rank_e, *abias;
+    const float *out_norm_l, *anchor_norm, *fin_w, *fin_b, *out_w, *out_b, *in_w, *in_b, *aout_w, *aout_b;
+    std::vector<LcLayer> LL;
+    size_t bytes = 0;
+};
+
+bool load_dflash(const std::string& path, const Model& tm, Dflash& d, std::string& err) {
+    const auto t0 = Clock::now();
+    const strata::GgufModel gm = strata::GgufModel::open(path);
+    const strata::MetaValue* arch = meta(gm, "general.architecture");
+    if (!arch || arch->s != "dflash") { err = "--dflash: not a dflash GGUF"; return false; }
+    auto num = [&](const std::string& k, double dflt) {
+        const strata::MetaValue* v = meta(gm, k);
+        return v ? v->num() : dflt;
+    };
+    d.n_layers = (int) num("dflash.block_count", 0);
+    d.N = (int) num("dflash.embedding_length", 0);
+    d.H = (int) num("dflash.attention.head_count", 0);
+    d.HKV = (int) num("dflash.attention.head_count_kv", 0);
+    d.FF = (int) num("dflash.feed_forward_length", 0);
+    d.block = (int) num("dflash.block_size", 0);
+    d.conv_k = (int) num("dflash.conv_kernel_size", 0);
+    d.conv_g = (int) num("dflash.conv_group_size", 0);
+    d.window = (int) num("dflash.attention.sliding_window", 0);
+    d.eps = (float) num("dflash.attention.layer_norm_rms_epsilon", 1e-6);
+    d.rope_base = (float) num("dflash.rope.freq_base", 10000.0);
+    d.mask = (int) num("tokenizer.ggml.mask_token_id", -1);
+    d.hidden = (int) num("lilicorr.hidden_size", 0);
+    d.topk = (int) num("lilicorr.candidate_topk", 0);
+    d.heads = (int) num("lilicorr.num_heads", 0);
+    d.lc_layers = (int) num("lilicorr.num_layers", 0);
+    d.fdim = (int) num("lilicorr.factor_dim", 0);
+    d.mlp = (int) num("lilicorr.mlp_hidden_size", 0);
+    d.vec_eps = (float) num("lilicorr.vector_eps", 1e-4);
+    d.logit_scale = (float) num("lilicorr.logit_scale", 1.0);
+    const int key_len = (int) num("dflash.attention.key_length", 0);
+    const bool causal = num("dflash.attention.causal", 1) != 0;
+    const strata::MetaValue* tl = meta(gm, "dflash.target_layers");
+    if (tl && tl->type == strata::MetaType::ARRAY)
+        for (const auto& it : tl->items) d.taps.push_back((int) it.num());
+    // what this implementation covers (the Bolt drafter): LiLiCorr on, no DFlash2 selector, no DSpark head, the
+    // SWA pattern all-sliding, a 2-tap conv, the hidden the target's
+    const strata::MetaValue* swp = meta(gm, "dflash.attention.sliding_window_pattern");
+    bool all_swa = swp && swp->type == strata::MetaType::ARRAY && (int) swp->items.size() == d.n_layers;
+    if (all_swa) for (const auto& it : swp->items) all_swa &= it.num() != 0;
+    if (d.N != tm.g.N || key_len != 128 || d.H * 128 != d.N || d.HKV <= 0 || d.H % d.HKV || d.block != 8 || d.conv_k < 1 ||
+        d.conv_g <= 0 || d.N % d.conv_g || d.window <= 0 || d.window + 16 > kDfMaxKeys || causal || !all_swa ||
+        d.taps.empty() || d.topk <= 0 || d.topk > 8 || d.hidden != d.heads * 128 || d.lc_layers <= 0 ||
+        (d.block - 1) * d.topk > 64 || d.mask < 0 || num("dflash.selector_top_k", 0) != 0 || gm.find("markov_w1.weight") ||
+        gm.find("d2t") || gm.find("output.weight") || gm.find("token_embd.weight")) {
+        err = "--dflash: a drafter geometry this implementation does not take (it is written for Bolt's LiLiCorr "
+              "drafter: block 8, head 128, all-SWA non-causal, LiLiCorr top-k <= 8, the target's embedding and head)";
+        return false;
+    }
+    for (int t : d.taps)
+        if (t < 0 || t >= tm.g.n_layers) { err = "--dflash: a target layer outside the model"; return false; }
+    auto find = [&](const std::string& name) -> const strata::TensorInfo* {
+        const strata::TensorInfo* t = gm.find(name);
+        if (!t) {
+            std::fprintf(stderr, "strata-nh: --dflash: missing %s\n", name.c_str());
+            std::exit(1);
+        }
+        return t;
+    };
+    auto f32 = [&](const std::string& name) -> const float* {
+        size_t s = 0;
+        const strata::TensorInfo* t = gm.find(name, &s);
+        if (!t) { std::fprintf(stderr, "strata-nh: --dflash: missing %s\n", name.c_str()); std::exit(1); }
+        d.bytes += t->elements() * 4;
+        return upload_f32(*t, gm.shard(s).tensor_data(*t));
+    };
+    // a matrix's rows as host bytes: NVFP4 kept NVFP4 under --nvfp4 native (its .scale on the output, as the main
+    // model's), else Q8_0 (NVFP4 with its .scale folded in, BF16/F16/F32 quantized, Q8_0 as is)
+    struct HostMat {
+        std::vector<uint8_t> q;
+        int type = kTypeQ8_0, n_in = 0, n_out = 0;
+        float s2 = 1.f;
+        const std::string* name = nullptr;
+    };
+    int nvfp4_native = 0;
+    auto host_mat = [&](const std::string& name) -> HostMat {
+        size_t s = 0;
+        const strata::TensorInfo* t = gm.find(name, &s);
+        if (!t) { std::fprintf(stderr, "strata-nh: --dflash: missing %s\n", name.c_str()); std::exit(1); }
+        HostMat h;
+        h.n_in = (int) t->shape[0];
+        h.n_out = (int) t->shape[1];
+        if (h.n_in % 64) { std::fprintf(stderr, "strata-nh: --dflash: %s has rows of %d\n", name.c_str(), h.n_in); std::exit(1); }
+        const std::string base = name.substr(0, name.size() - 7);   // ".weight"
+        float scale2 = 1.f;
+        size_t ss = 0;
+        if (const strata::TensorInfo* ts = gm.find(base + ".scale", &ss)) {
+            if (ts->elements() != 1 || ts->type != 0) { std::fprintf(stderr, "strata-nh: %s.scale is not one F32\n", base.c_str()); std::exit(1); }
+            std::memcpy(&scale2, gm.shard(ss).tensor_data(*ts), 4);
+            if (t->type != kTypeNvfp4) { std::fprintf(stderr, "strata-nh: %s: a .scale on a non-NVFP4 matrix\n", name.c_str()); std::exit(1); }
+        }
+        const uint8_t* src = gm.shard(s).tensor_data(*t);
+        if (t->type == kTypeNvfp4 && g_nvfp4_native) {
+            if (h.n_in % 256) { std::fprintf(stderr, "strata-nh: --dflash: %s is NVFP4 with a row of %d (not whole 256s)\n", name.c_str(), h.n_in); std::exit(1); }
+            h.q.assign(src, src + strata::tensor_payload_bytes(*t));
+            h.type = kTypeNvfp4;
+            h.s2 = scale2;
+            ++nvfp4_native;
+            return h;
+        }
+        if (t->type == kTypeNvfp4) { h.q = nvfp4_to_q8_0(src, h.n_in, h.n_out, scale2); return h; }
+        if (t->type == kTypeQ8_0) { h.q.assign(src, src + strata::tensor_payload_bytes(*t)); return h; }
+        std::vector<float> f((size_t) h.n_in * h.n_out);
+        if (t->type == 0) std::memcpy(f.data(), src, f.size() * 4);
+        else if (t->type == 30) for (size_t i = 0; i < f.size(); ++i) f[i] = bf16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
+        else if (t->type == 1) for (size_t i = 0; i < f.size(); ++i) f[i] = f16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
+        else { std::fprintf(stderr, "strata-nh: --dflash: %s is %s\n", name.c_str(), t->type_name()); std::exit(1); }
+        h.q = f32_to_q8_0(f.data(), h.n_in, h.n_out);
+        return h;
+    };
+    auto up = [&](const HostMat& h, const std::string& name) -> Mat {
+        Mat w;
+        w.type = h.type;
+        w.n_in = h.n_in;
+        w.n_out = h.n_out;
+        w.s2 = h.s2;
+        const size_t tail = h.type == kTypeNvfp4 ? kTail : 0;   // the NVFP4 MMVQ reads a little past a matrix
+        uint8_t* p = nullptr;
+        CK(cudaMalloc(&p, h.q.size() + tail));
+        if (tail) CK(cudaMemset(p + h.q.size(), 0, tail));
+        CK(cudaMemcpy(p, h.q.data(), h.q.size(), cudaMemcpyHostToDevice));
+        if (h.type == kTypeNvfp4 && std::getenv("STRATA_NH_NVFP4_CHECK")) nvfp4_check("dflash " + name, h.q.data(), p, h.n_in, h.n_out, h.s2);
+        d.bytes += h.q.size();
+        w.d = p;
+        return w;
+    };
+    auto mat = [&](const std::string& name) -> Mat { return up(host_mat(name), name); };
+    {   // fc [taps * N -> N], split by tap along the rows' blocks (Q8_0: 34 bytes of 32; NVFP4: 36 bytes of 64): the
+        // slice of tap k is blocks k*N/bv .. (k+1)*N/bv of every row
+        const HostMat h = host_mat("fc.weight");
+        if (h.n_in != (int) d.taps.size() * d.N || h.n_out != d.N) { err = "--dflash: fc.weight is not [taps x N -> N]"; return false; }
+        const size_t bv = h.type == kTypeNvfp4 ? 64 : 32, bb = h.type == kTypeNvfp4 ? 36 : 34;
+        const size_t row = (size_t) h.n_in / bv * bb, part = (size_t) d.N / bv * bb;
+        for (size_t k = 0; k < d.taps.size(); ++k) {
+            HostMat s;
+            s.type = h.type;
+            s.n_in = d.N;
+            s.n_out = h.n_out;
+            s.s2 = h.s2;
+            s.q.resize((size_t) h.n_out * part);
+            for (int r = 0; r < h.n_out; ++r) std::memcpy(s.q.data() + (size_t) r * part, h.q.data() + (size_t) r * row + k * part, part);
+            d.fc.push_back(up(s, "fc.weight[" + std::to_string(k) + "]"));
+        }
+    }
+    d.enc_norm = f32("enc.output_norm.weight");
+    d.out_norm = f32("output_norm.weight");
+    auto B = [](int l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
+    for (int l = 0; l < d.n_layers; ++l) {
+        DfLayer y;
+        y.attn_norm = f32(B(l, "attn_norm.weight"));
+        y.ffn_norm = f32(B(l, "ffn_norm.weight"));
+        y.q_norm = f32(B(l, "attn_q_norm.weight"));
+        y.k_norm = f32(B(l, "attn_k_norm.weight"));
+        y.sinks = f32(B(l, "attn_sinks.weight"));
+        y.attn_cbase = f32(B(l, "attn_conv_base"));
+        y.ffn_cbase = f32(B(l, "ffn_conv_base"));
+        y.wq = mat(B(l, "attn_q.weight"));
+        y.wk = mat(B(l, "attn_k.weight"));
+        y.wv = mat(B(l, "attn_v.weight"));
+        y.wo = mat(B(l, "attn_output.weight"));
+        y.attn_conv = mat(B(l, "attn_conv_proj.weight"));
+        y.ffn_conv = mat(B(l, "ffn_conv_proj.weight"));
+        y.gate = mat(B(l, "ffn_gate.weight"));
+        y.up = mat(B(l, "ffn_up.weight"));
+        y.down = mat(B(l, "ffn_down.weight"));
+        const int proj = 2 * d.conv_k * (d.N / d.conv_g);
+        const strata::TensorInfo* cb = find(B(l, "attn_conv_base"));
+        if (y.wq.n_out != d.N || y.wk.n_out != d.HKV * 128 || y.wv.n_out != d.HKV * 128 || y.attn_conv.n_out != proj ||
+            y.ffn_conv.n_out != proj || y.gate.n_out != d.FF || y.down.n_in != d.FF || cb->elements() != (uint64_t) 2 * d.conv_k * d.N) {
+            err = "--dflash: " + B(l, "tensors have unexpected shapes");
+            return false;
+        }
+        d.L.push_back(y);
+    }
+    // LiLiCorr: its blocks are blk.<n_layers + i>, the feature MLP blk.<n_layers + lc_layers>
+    const int fb = d.n_layers + d.lc_layers;
+    d.token_proj = mat("lilicorr.token_proj.weight");
+    d.token_b = f32("lilicorr.token_proj.bias");
+    d.pass_proj = mat("lilicorr.pass_hidden_proj.weight");
+    d.pass_b = f32("lilicorr.pass_hidden_proj.bias");
+    d.ctx_proj = mat("lilicorr.context_proj.weight");
+    d.ctx_b = f32("lilicorr.context_proj.bias");
+    d.fnorm_w = f32(B(fb, "ffn_norm.weight"));
+    d.fnorm_b = f32(B(fb, "ffn_norm.bias"));
+    d.f1_w = f32(B(fb, "ffn_up.weight"));
+    d.f1_b = f32(B(fb, "ffn_up.bias"));
+    d.f3_w = f32(B(fb, "ffn_down.weight"));
+    d.f3_b = f32(B(fb, "ffn_down.bias"));
+    d.slot_e = f32("lilicorr.slot_embedding.weight");
+    d.rank_e = f32("lilicorr.rank_embedding.weight");
+    d.abias = f32("lilicorr.attention_bias.bias");
+    d.out_norm_l = f32("lilicorr.output_norm.weight");
+    d.anchor_norm = f32("lilicorr.anchor_norm.weight");
+    d.fin_w = f32("lilicorr.factor_input_proj.weight");
+    d.fin_b = f32("lilicorr.factor_input_proj.bias");
+    d.out_w = f32("lilicorr.out_head.weight");
+    d.out_b = f32("lilicorr.out_head.bias");
+    d.in_w = f32("lilicorr.in_head.weight");
+    d.in_b = f32("lilicorr.in_head.bias");
+    d.aout_w = f32("lilicorr.anchor_out_head.weight");
+    d.aout_b = f32("lilicorr.anchor_out_head.bias");
+    {
+        const int nodes = (d.block - 1) * d.topk;
+        const strata::TensorInfo* ab = find("lilicorr.attention_bias.bias");
+        const strata::TensorInfo* f1 = find(B(fb, "ffn_up.weight"));
+        const strata::TensorInfo* ow = find("lilicorr.out_head.weight");
+        if (ab->elements() != (uint64_t) nodes * nodes * d.heads || f1->shape[0] != 5 || (int) f1->shape[1] != d.hidden ||
+            (int) ow->shape[1] != d.fdim || d.token_proj.n_out != d.hidden || d.pass_proj.n_in != d.N ||
+            find("lilicorr.slot_embedding.weight")->elements() != (uint64_t) (d.block - 1) * d.hidden ||
+            find("lilicorr.rank_embedding.weight")->elements() != (uint64_t) d.topk * d.hidden ||
+            find("lilicorr.factor_input_proj.weight")->shape[0] != (uint64_t) 3 * d.hidden) {
+            err = "--dflash: LiLiCorr tensors have unexpected shapes";
+            return false;
+        }
+    }
+    for (int i = 0; i < d.lc_layers; ++i) {
+        const int b = d.n_layers + i;
+        LcLayer y;
+        y.attn_norm = f32(B(b, "attn_norm.weight"));
+        y.mlp_norm = f32(B(b, "ffn_norm.weight"));
+        y.in_proj = f32("lilicorr.layers." + std::to_string(i) + ".attn.in_proj.weight");
+        y.in_proj_b = f32("lilicorr.layers." + std::to_string(i) + ".attn.in_proj.bias");
+        y.out_proj = mat(B(b, "attn_output.weight"));
+        y.out_b = f32(B(b, "attn_output.bias"));
+        y.mlp0 = mat(B(b, "ffn_up.weight"));
+        y.mlp0_b = f32(B(b, "ffn_up.bias"));
+        y.mlp2 = mat(B(b, "ffn_down.weight"));
+        y.mlp2_b = f32(B(b, "ffn_down.bias"));
+        if (y.mlp0.n_out != d.mlp || y.out_proj.n_in != d.hidden) { err = "--dflash: LiLiCorr layer shapes"; return false; }
+        d.LL.push_back(y);
+    }
+    std::fprintf(stderr, "strata-nh: DFlash drafter %s: %d layers, block %d, taps", path.c_str(), d.n_layers, d.block);
+    for (int t : d.taps) std::fprintf(stderr, " %d", t);
+    std::fprintf(stderr, ", window %d, mask %d; LiLiCorr top-%d x %d layers; %.2f GiB on the GPU (%s) in %.1f s\n", d.window,
+                 d.mask, d.topk, d.lc_layers, (double) d.bytes / (1 << 30),
+                 nvfp4_native ? "NVFP4 kept native + Q8_0 for the rest" : "Q8_0", ms_since(t0) / 1000.0);
     return true;
 }
 
@@ -546,6 +1107,13 @@ struct Engine {
     int n_chunk = 0, att_rows = 0;
     std::vector<float*> conv, S, vbuf;   // per Mamba layer: conv history, state, a verify window's zx rows
     std::vector<__half*> kc, vc;         // per attention layer (+ the MTP block's at n_attn)
+    // --kv q8_0 / q4_0 (kv_fmt 1 / 2): codes + per-32 FP16 scales instead of kc / vc (nh_kernels.cuh); the prompt's
+    // GEMMs read FP16 slices of kKvSlice cells dequantized into kv_tk / kv_tv.  0 (default): the FP16 cache above.
+    int kv_fmt = 0;
+    std::vector<uint8_t*> kq, vq;
+    std::vector<__half*> ks, vs;
+    static constexpr int kKvSlice = 16384;
+    __half *kv_tk = nullptr, *kv_tv = nullptr;
     strata::prefill::Gemm gemm;
     cublasHandle_t blas = nullptr;
     static constexpr int kSplitK = 16;
@@ -676,8 +1244,8 @@ struct Engine {
     /// read by prefetch_issue once that sublayer's kernels are queued too.
     void prefetch_begin(const Layer& Ln, int T) {
         const Geo& g = m->g;
-        f32mm(Ln.moe.router, h, logits_pf, g.N, g.E, T);
-        k_route<<<T, 512, 0, st>>>(logits_pf, Ln.moe.bias, g.E, g.top_k, g.w_scale, g.w_norm, ids_pf, wts_pf);
+        f32mm(Ln.moe.router, h, logits_pf, g.N, Ln.moe.layer_e, T);
+        k_route<<<T, 512, 0, st>>>(logits_pf, Ln.moe.bias, Ln.moe.layer_e, g.top_k, g.w_scale, g.w_norm, ids_pf, wts_pf);
         CK(cudaMemcpyAsync(h_pfids, ids_pf, (size_t) T * g.top_k * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaEventRecord(ev_pfroute, st));
     }
@@ -725,6 +1293,279 @@ struct Engine {
     // --dump-layers: every main forward's sublayer outputs (the residual x), [pos][layer][N] f32 (parity.py)
     FILE* dump_f = nullptr;
     std::vector<float> dump_buf;
+    // ---- the DFlash drafter (--dflash; see load_dflash): the context taps ride on every main forward, a step drafts
+    // a block and verifies it with the same window as --mtp (the Mamba state committed for the accepted rows only)
+    const Dflash* df = nullptr;
+    int df_n = 0, df_R = 0;            // drafts per step (<= block - 1); ring cells (>= window + block, >= the chunk)
+    std::vector<int> df_tap;           // per target sublayer: its index among the taps (-1: none)
+    std::vector<__half*> df_kr, df_vr; // per draft layer: the context K / V ring [cell][HKV][128]
+    float *df_acc = nullptr, *df_g = nullptr, *df_k = nullptr, *df_v = nullptr, *df_anchor = nullptr;
+    float *dx_ = nullptr, *dh_ = nullptr, *dh2_ = nullptr, *ddyn = nullptr, *dq_ = nullptr, *dk_ = nullptr, *dv_ = nullptr;
+    float *dat = nullptr, *dy_ = nullptr, *dy2_ = nullptr, *dg_ = nullptr, *du_ = nullptr, *dhout = nullptr, *dlog = nullptr;
+    void* dq8 = nullptr;
+    __half* dx16 = nullptr;
+    int32_t *dtok = nullptr, *dcand = nullptr;
+    float* dfeat = nullptr;
+    float *lc_emb = nullptr, *lc_tok = nullptr, *lc_pass = nullptr, *lc_f0 = nullptr, *lc_f = nullptr, *lc_x = nullptr,
+          *lc_a = nullptr, *lc_qkv = nullptr, *lc_ao = nullptr, *lc_t = nullptr, *lc_m0 = nullptr, *lc_anc = nullptr,
+          *lc_ancn = nullptr, *lc_fin = nullptr, *lc_fac = nullptr, *lc_out = nullptr, *lc_in = nullptr, *lc_aout = nullptr,
+          *lc_sc = nullptr;
+    float *h_dlog = nullptr, *h_sc = nullptr, *h_feat = nullptr;
+    int32_t* h_cand = nullptr;
+    long long df_offered = 0, df_accepted = 0, df_steps = 0;
+    double df_draft_ms = 0, df_verify_ms = 0;
+    size_t df_vram = 0;
+
+    void init_dflash() {
+        const Dflash& D = *df;
+        const Geo& g = m->g;
+        size_t fr0 = 0, fr1 = 0, tot = 0;
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemGetInfo(&fr0, &tot));
+        const size_t T = (size_t) tmax, N = (size_t) g.N, B = (size_t) D.block, KV = (size_t) D.HKV * 128;
+        const size_t nodes = (B - 1) * D.topk, hid = (size_t) D.hidden, proj = (size_t) 2 * D.conv_k * (D.N / D.conv_g);
+        df_R = std::max(tmax, D.window + 16);
+        df_tap.assign((size_t) g.n_layers, -1);
+        for (size_t k = 0; k < D.taps.size(); ++k) df_tap[(size_t) D.taps[k]] = (int) k;
+        for (int l = 0; l < D.n_layers; ++l) {
+            df_kr.push_back(dalloc_t<__half>((size_t) df_R * KV));
+            df_vr.push_back(dalloc_t<__half>((size_t) df_R * KV));
+        }
+        df_acc = dalloc(T * N); df_g = dalloc(T * N); df_k = dalloc(T * KV); df_v = dalloc(T * KV); df_anchor = dalloc(N);
+        for (float** b : {&dx_, &dh_, &dh2_, &dq_, &dat, &dy_, &dy2_, &dhout}) *b = dalloc(B * N);
+        ddyn = dalloc(B * proj); dk_ = dalloc(B * KV); dv_ = dalloc(B * KV);
+        dg_ = dalloc(B * D.FF); du_ = dalloc(B * D.FF); dlog = dalloc(B * g.V);
+        CK(cudaMalloc(&dq8, K::native_q8_1_bytes(std::max(D.FF, D.N), 1) * B));
+        dx16 = dalloc_t<__half>(std::max<size_t>(T, 64) * std::max<size_t>(N, (size_t) D.mlp));
+        dtok = dalloc_t<int32_t>(B); dcand = dalloc_t<int32_t>(nodes); dfeat = dalloc(nodes * 5);
+        lc_emb = dalloc(nodes * N);
+        for (float** b : {&lc_tok, &lc_f0, &lc_f, &lc_x, &lc_a, &lc_ao, &lc_t, &lc_fac}) *b = dalloc(nodes * hid);
+        lc_pass = dalloc(B * hid); lc_qkv = dalloc(nodes * 3 * hid); lc_fin = dalloc(nodes * 3 * hid);
+        lc_m0 = dalloc(nodes * D.mlp); lc_anc = dalloc(hid); lc_ancn = dalloc(hid);
+        lc_out = dalloc(nodes * D.fdim); lc_in = dalloc(nodes * D.fdim); lc_aout = dalloc(D.fdim);
+        lc_sc = dalloc(64 * 64);
+        CK(cudaHostAlloc((void**) &h_dlog, (B - 1) * g.V * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &h_sc, 64 * 64 * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &h_feat, nodes * 5 * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &h_cand, nodes * 4, cudaHostAllocDefault));
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemGetInfo(&fr1, &tot));
+        df_vram = D.bytes + (fr0 - fr1);
+        std::fprintf(stderr, "strata-nh: DFlash: %d drafts a step, ring %d cells; %.2f GiB of VRAM (weights %.2f + buffers %.2f)\n",
+                     df_n, df_R, (double) df_vram / (1 << 30), (double) D.bytes / (1 << 30), (double) (fr0 - fr1) / (1 << 30));
+    }
+    /// out [T][n_out] = w x on the drafter's own scratch (its rows are wider than the engine's q8 / x16)
+    void dmm(const Mat& w, const float* xin, float* out, int T) {
+        if (T > kGemmT) {
+            k_to_f16<<<grid1((int64_t) w.n_in * T), kThreads, 0, st>>>(xin, dx16, (int64_t) w.n_in * T);
+            if (w.type == kTypeNvfp4) {   // --nvfp4 native: as apply(), NVFP4 -> FP16 in the GEMM's scratch, then .scale
+                const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(w.n_out, gemm.scratch_elems() / w.n_in));
+                const size_t rb = (size_t) w.n_in / 64 * 36;
+                for (int64_t r0 = 0; r0 < w.n_out; r0 += rows) {
+                    const int64_t n = std::min<int64_t>(rows, w.n_out - r0);
+                    K::iq_dequant_f16(kTypeNvfp4, w.d + (size_t) r0 * rb, n * w.n_in, gemm.scratch(), st);
+                    gemm.f16((const uint16_t*) dx16, gemm.scratch(), out + r0, T, n, w.n_in, w.n_out);
+                }
+                k_scale_f32<<<grid1((int64_t) T * w.n_out), kThreads, 0, st>>>(out, (int64_t) T * w.n_out, w.s2);
+                return;
+            }
+            gemm.native((const uint16_t*) dx16, w.type, w.d, out, T, w.n_out, w.n_in);
+        } else {
+            K::native_quantize_q8_1(xin, dq8, w.n_in * T, 1, st);
+            mmq(w, dq8, out, T);
+        }
+    }
+    void bias(float* xp, const float* b, int n, int T, int act = 0) {
+        k_df_bias_act<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xp, b, n, (int64_t) n * T, act);
+    }
+    /// A main forward's tap: x (the residual at the input of sublayer l) through fc's slice, summed into df_acc.
+    void df_tap_layer(size_t l, int T) {
+        const int N = m->g.N;
+        if (l == 0) CK(cudaMemsetAsync(df_acc, 0, (size_t) T * N * 4, st));
+        const int k = df_tap[l];
+        if (k < 0) return;
+        dmm(df->fc[(size_t) k], x, df_g, T);
+        k_df_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(df_acc, df_g, (int64_t) T * N);
+    }
+    /// After a main forward over positions p0 .. p0+T-1: g = norm(fc(taps)), every draft layer's K / V into the ring.
+    void df_context(int T, int64_t p0) {
+        const Dflash& D = *df;
+        const int N = m->g.N, KV = D.HKV * 128;
+        k_rms_ld<<<T, kThreads, 0, st>>>(df_acc, N, D.enc_norm, df_g, N, N, D.eps);
+        for (int l = 0; l < D.n_layers; ++l) {
+            const DfLayer& y = D.L[(size_t) l];
+            dmm(y.wk, df_g, df_k, T);
+            dmm(y.wv, df_g, df_v, T);
+            k_df_norm_rope<<<dim3(T, D.HKV), 128, 0, st>>>(df_k, KV, y.k_norm, D.eps, p0, D.rope_base);
+            k_df_ring_store<<<dim3(T, D.HKV), 128, 0, st>>>(df_k, df_v, df_kr[(size_t) l], df_vr[(size_t) l], D.HKV, p0, df_R);
+        }
+    }
+    /// The block [x_tok, MASK ...] at positions pos .. pos+block-1 -> n drafts (the LiLiCorr lattice's greedy walk).
+    void df_draft(int x_tok, int n, std::vector<int32_t>& drafts) {
+        const Dflash& D = *df;
+        const Geo& g = m->g;
+        const int N = g.N, B = D.block, KV = D.HKV * 128, proj = 2 * D.conv_k * (D.N / D.conv_g), S = B - 1;
+        const int nodes = S * D.topk, hid = D.hidden, tk = D.topk;
+        const float scale = 1.0f / sqrtf(128.f);
+        CK(cudaStreamSynchronize(st));
+        hpin[16] = x_tok;
+        for (int i = 1; i < B; ++i) hpin[16 + i] = D.mask;
+        CK(cudaMemcpyAsync(dtok, hpin + 16, (size_t) B * 4, cudaMemcpyHostToDevice, st));
+        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, dtok, B, N, dx_, st);
+        const unsigned gBN = grid1((int64_t) B * N);
+        for (int l = 0; l < D.n_layers; ++l) {
+            const DfLayer& y = D.L[(size_t) l];
+            k_rms_ld<<<B, kThreads, 0, st>>>(dx_, N, y.attn_norm, dh_, N, N, D.eps);
+            dmm(y.attn_conv, dh_, ddyn, B);
+            k_df_conv<<<gBN, kThreads, 0, st>>>(dh_, ddyn, proj, y.attn_cbase, 0, dh2_, B, N, D.conv_g, D.conv_k);
+            dmm(y.wq, dh2_, dq_, B);
+            dmm(y.wk, dh2_, dk_, B);
+            dmm(y.wv, dh2_, dv_, B);
+            k_df_norm_rope<<<dim3(B, D.H), 128, 0, st>>>(dq_, N, y.q_norm, D.eps, pos, D.rope_base);
+            k_df_norm_rope<<<dim3(B, D.HKV), 128, 0, st>>>(dk_, KV, y.k_norm, D.eps, pos, D.rope_base);
+            k_df_attn<<<dim3(B, D.H), 128, 0, st>>>(dq_, dk_, dv_, df_kr[(size_t) l], df_vr[(size_t) l], y.sinks, D.H, D.HKV, B,
+                                                     pos, df_R, D.window, scale, dat);
+            dmm(y.wo, dat, dy_, B);
+            k_df_conv<<<gBN, kThreads, 0, st>>>(dy_, ddyn, proj, y.attn_cbase + (size_t) D.conv_k * N, 1, dy2_, B, N, D.conv_g,
+                                                D.conv_k);
+            k_add_norm<<<B, kThreads, 0, st>>>(dx_, dy2_, nullptr, y.ffn_norm, dh_, N, D.eps, false);
+            dmm(y.ffn_conv, dh_, ddyn, B);
+            k_df_conv<<<gBN, kThreads, 0, st>>>(dh_, ddyn, proj, y.ffn_cbase, 0, dh2_, B, N, D.conv_g, D.conv_k);
+            dmm(y.gate, dh2_, dg_, B);
+            dmm(y.up, dh2_, du_, B);
+            k_df_swiglu<<<grid1((int64_t) B * D.FF), kThreads, 0, st>>>(dg_, du_, (int64_t) B * D.FF);
+            dmm(y.down, dg_, dy_, B);
+            k_df_conv<<<gBN, kThreads, 0, st>>>(dy_, ddyn, proj, y.ffn_cbase + (size_t) D.conv_k * N, 1, dy2_, B, N, D.conv_g,
+                                                D.conv_k);
+            k_df_add<<<gBN, kThreads, 0, st>>>(dx_, dy2_, (int64_t) B * N);
+        }
+        k_rms_ld<<<B, kThreads, 0, st>>>(dx_, N, D.out_norm, dhout, N, N, D.eps);
+        dmm(m->head, dhout + N, dlog, S);   // the block's rows 1 .. B-1 (row 0 is the anchor token)
+        CK(cudaMemcpyAsync(h_dlog, dlog, (size_t) S * g.V * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        // the top-k candidates of each position (descending logit) and their features [lp, p, lp - lp_0, rank / (k-1), rank == 0]
+        for (int s = 0; s < S; ++s) {
+            const float* lg = h_dlog + (size_t) s * g.V;
+            int ci[8];
+            float cv[8];
+            int nc = 0;
+            float mx = -INFINITY;
+            for (int v = 0; v < g.V; ++v) {
+                const float a = lg[v];
+                mx = std::max(mx, a);
+                if (nc < tk || a > cv[nc - 1]) {
+                    int p = nc < tk ? nc++ : tk - 1;
+                    while (p > 0 && cv[p - 1] < a) { cv[p] = cv[p - 1]; ci[p] = ci[p - 1]; --p; }
+                    cv[p] = a;
+                    ci[p] = v;
+                }
+            }
+            double sum = 0;
+            for (int v = 0; v < g.V; ++v) sum += std::exp((double) (lg[v] - mx));
+            const double lz = (double) mx + std::log(sum);
+            for (int r = 0; r < tk; ++r) {
+                const int nd = s * tk + r;
+                const float lp = (float) ((double) cv[r] - lz), lp0 = (float) ((double) cv[0] - lz);
+                h_cand[nd] = ci[r];
+                float* f = h_feat + (size_t) nd * 5;
+                f[0] = lp;
+                f[1] = std::exp(lp);
+                f[2] = lp - lp0;
+                f[3] = tk == 1 ? 0.f : (float) r / (float) (tk - 1);
+                f[4] = r == 0 ? 1.f : 0.f;
+            }
+        }
+        CK(cudaMemcpyAsync(dcand, h_cand, (size_t) nodes * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(dfeat, h_feat, (size_t) nodes * 5 * 4, cudaMemcpyHostToDevice, st));
+        // ---- LiLiCorr
+        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, dcand, nodes, N, lc_emb, st);
+        dmm(D.token_proj, lc_emb, lc_tok, nodes);
+        bias(lc_tok, D.token_b, hid, nodes);
+        dmm(D.pass_proj, dhout + N, lc_pass, S);
+        bias(lc_pass, D.pass_b, hid, S);
+        k_lc_feat<<<nodes, kThreads, 0, st>>>(dfeat, D.fnorm_w, D.fnorm_b, D.f1_w, D.f1_b, lc_f0, hid);
+        f32mm(D.f3_w, lc_f0, lc_f, hid, hid, nodes);
+        bias(lc_f, D.f3_b, hid, nodes);
+        const unsigned gNH = grid1((int64_t) nodes * hid);
+        k_lc_combine<<<gNH, kThreads, 0, st>>>(lc_tok, lc_pass, lc_f, D.slot_e, D.rank_e, lc_x, hid, tk, nodes);
+        dmm(D.ctx_proj, df_anchor, lc_anc, 1);
+        bias(lc_anc, D.ctx_b, hid, 1);
+        for (const LcLayer& y : D.LL) {
+            k_rms_ld<<<nodes, kThreads, 0, st>>>(lc_x, hid, y.attn_norm, lc_a, hid, hid, D.eps);
+            f32mm(y.in_proj, lc_a, lc_qkv, hid, 3 * hid, nodes);
+            bias(lc_qkv, y.in_proj_b, 3 * hid, nodes);
+            k_lc_attn<<<dim3(nodes, D.heads), 128, 0, st>>>(lc_qkv, D.abias, nodes, hid, 128, scale, lc_ao);
+            dmm(y.out_proj, lc_ao, lc_t, nodes);
+            bias(lc_t, y.out_b, hid, nodes);
+            k_df_add<<<gNH, kThreads, 0, st>>>(lc_x, lc_t, (int64_t) nodes * hid);
+            k_rms_ld<<<nodes, kThreads, 0, st>>>(lc_x, hid, y.mlp_norm, lc_a, hid, hid, D.eps);
+            dmm(y.mlp0, lc_a, lc_m0, nodes);
+            bias(lc_m0, y.mlp0_b, D.mlp, nodes, 1);
+            dmm(y.mlp2, lc_m0, lc_t, nodes);
+            bias(lc_t, y.mlp2_b, hid, nodes);
+            k_df_add<<<gNH, kThreads, 0, st>>>(lc_x, lc_t, (int64_t) nodes * hid);
+        }
+        k_rms_ld<<<nodes, kThreads, 0, st>>>(lc_x, hid, D.out_norm_l, lc_a, hid, hid, D.eps);
+        k_rms_ld<<<1, kThreads, 0, st>>>(lc_anc, hid, D.anchor_norm, lc_ancn, hid, hid, D.eps);
+        k_lc_factor_in<<<gNH, kThreads, 0, st>>>(lc_a, lc_ancn, lc_fin, hid, nodes);
+        f32mm(D.fin_w, lc_fin, lc_fac, 3 * hid, hid, nodes);
+        bias(lc_fac, D.fin_b, hid, nodes, 1);
+        f32mm(D.out_w, lc_fac, lc_out, hid, D.fdim, nodes);
+        bias(lc_out, D.out_b, D.fdim, nodes);
+        k_lc_l2<<<nodes, kThreads, 0, st>>>(lc_out, D.fdim, D.vec_eps);
+        f32mm(D.in_w, lc_fac, lc_in, hid, D.fdim, nodes);
+        bias(lc_in, D.in_b, D.fdim, nodes);
+        k_lc_l2<<<nodes, kThreads, 0, st>>>(lc_in, D.fdim, D.vec_eps);
+        f32mm(D.aout_w, lc_ancn, lc_aout, hid, D.fdim, 1);
+        bias(lc_aout, D.aout_b, D.fdim, 1);
+        k_lc_l2<<<1, kThreads, 0, st>>>(lc_aout, D.fdim, D.vec_eps);
+        k_lc_scores<<<dim3(S, tk), kThreads, 0, st>>>(lc_in, lc_out, lc_aout, tk, D.fdim, D.logit_scale, lc_sc);
+        const size_t nsc = (size_t) tk + (size_t) (S - 1) * tk * tk;
+        CK(cudaMemcpyAsync(h_sc, lc_sc, nsc * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        // the greedy walk (common/speculative.cpp): slot 0 from the anchor, then from the predecessor's candidate
+        drafts.clear();
+        int pred = 0;
+        for (int s = 0; s < std::min(n, S); ++s) {
+            const float* sc = s == 0 ? h_sc : h_sc + tk + ((size_t) (s - 1) * tk + pred) * tk;
+            pred = (int) (std::max_element(sc, sc + tk) - sc);
+            drafts.push_back(h_cand[s * tk + pred]);
+        }
+    }
+    /// One DFlash step (greedy): `x_tok` is the next token (decided, not processed).  Returns the accepted count a;
+    /// picks[0 .. a] are the window's picks.
+    int dflash_step(int x_tok, std::vector<int32_t>& drafts, int32_t* picks) {
+        const int N = m->g.N;
+        const auto t0 = Clock::now();
+        df_draft(x_tok, df_n, drafts);
+        const auto t1 = Clock::now();
+        if (!warming) df_draft_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const int D = (int) drafts.size(), T = D + 1;
+        hpin[16] = x_tok;
+        for (int d = 0; d < D; ++d) hpin[17 + d] = drafts[(size_t) d];
+        hpin[1] = (int32_t) pos;
+        CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+        forward(T, pos, T, true);
+        CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        int a = 0;
+        while (a < D && hpin[2 + a] == drafts[(size_t) a]) ++a;
+        for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
+        commit(a + 1);
+        CK(cudaMemcpyAsync(hlast, hmain + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(df_anchor, df_g + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        const int64_t before = pos;
+        pos += a + 1;
+        if (!warming) {
+            df_offered += D;
+            df_accepted += a;
+            ++df_steps;
+            df_verify_ms += ms_since(t1);
+        }
+        if (before / adapt_every != pos / adapt_every) rebalance(adapt_swaps);
+        return a;
+    }
 
     const Layer& moe_layer(int mi) const {
         if (mi == m->n_moe) return m->mtp_moe;
@@ -816,15 +1657,31 @@ struct Engine {
             S.push_back(dalloc((size_t) g.ssm_H * kSsmP * kSsmN));
             vbuf.push_back(dalloc((size_t) kVerify * vcols));
         }
+        const size_t kv_cells = (size_t) g.HKV * ctx;
+        const size_t kv_row = kv_fmt == 0 ? kHD * 2 : kv_fmt == 1 ? kHD + 8 : kHD / 2 + 8;   // bytes a cell-head
         for (int i = 0; i < m->n_attn + (m->has_mtp ? 1 : 0); ++i) {
-            kc.push_back(dalloc_t<__half>((size_t) g.HKV * ctx * kHD));
-            vc.push_back(dalloc_t<__half>((size_t) g.HKV * ctx * kHD));
+            if (kv_fmt == 0) {
+                kc.push_back(dalloc_t<__half>(kv_cells * kHD));
+                vc.push_back(dalloc_t<__half>(kv_cells * kHD));
+            } else {
+                const size_t cb = kv_cells * (kv_fmt == 1 ? kHD : kHD / 2);
+                kq.push_back(dalloc_t<uint8_t>(cb));
+                vq.push_back(dalloc_t<uint8_t>(cb));
+                ks.push_back(dalloc_t<__half>(kv_cells * 4));
+                vs.push_back(dalloc_t<__half>(kv_cells * 4));
+            }
+        }
+        if (kv_fmt != 0) {
+            kv_tk = dalloc_t<__half>((size_t) std::min(ctx, kKvSlice) * kHD);
+            kv_tv = dalloc_t<__half>((size_t) std::min(ctx, kKvSlice) * kHD);
         }
         CK(cudaDeviceSynchronize());
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "strata-nh: context %d cells (FP16 KV, %.2f GiB), prompt chunk %d, %.2f GiB of VRAM free\n",
-                     ctx, (double) kc.size() * 2 * g.HKV * ctx * kHD * 2 / (1 << 30), tmax, (double) fr / (1 << 30));
+        const size_t n_kv = (size_t) (m->n_attn + (m->has_mtp ? 1 : 0));
+        std::fprintf(stderr, "strata-nh: context %d cells (%s KV, %.2f GiB), prompt chunk %d, %.2f GiB of VRAM free\n",
+                     ctx, kv_fmt == 0 ? "FP16" : kv_fmt == 1 ? "Q8_0" : "Q4_0",
+                     (double) n_kv * 2 * kv_cells * kv_row / (1 << 30), tmax, (double) fr / (1 << 30));
     }
 
     void reset() {
@@ -846,6 +1703,13 @@ struct Engine {
     }
     void mmq(const Mat& w, const void* q, float* out, int T) {
         const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
+        if (w.type == kTypeNvfp4) {   // --nvfp4 native: iq_kernels' NVFP4 MMVQ, then the tensor scale
+            for (int c0 = 0; c0 < T; c0 += 8)
+                K::iq_mmvq(kTypeNvfp4, w.d, (const char*) q + (size_t) c0 * qb, out + (size_t) c0 * w.n_out, w.n_in,
+                           w.n_out, std::min(8, T - c0), st);
+            k_scale_f32<<<grid1((int64_t) T * w.n_out), kThreads, 0, st>>>(out, (int64_t) T * w.n_out, w.s2);
+            return;
+        }
         for (int c0 = 0; c0 < T; c0 += 8) {
             const int nc = std::min(8, T - c0);
             K::native_mmvq(w.type, w.d, (const char*) q + (size_t) c0 * qb, out + (size_t) c0 * w.n_out, w.n_in,
@@ -853,6 +1717,17 @@ struct Engine {
         }
     }
     void apply(const Mat& w, const void* q, float* out, int T) {
+        if (T > kGemmT && w.type == kTypeNvfp4) {   // NVFP4 -> FP16 in the GEMM's scratch (row slices), FP16 GEMM
+            const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(w.n_out, gemm.scratch_elems() / w.n_in));
+            const size_t rb = (size_t) w.n_in / 64 * 36;
+            for (int64_t r0 = 0; r0 < w.n_out; r0 += rows) {
+                const int64_t n = std::min<int64_t>(rows, w.n_out - r0);
+                K::iq_dequant_f16(kTypeNvfp4, w.d + (size_t) r0 * rb, n * w.n_in, gemm.scratch(), st);
+                gemm.f16((const uint16_t*) x16, gemm.scratch(), out + r0, T, n, w.n_in, w.n_out);
+            }
+            k_scale_f32<<<grid1((int64_t) T * w.n_out), kThreads, 0, st>>>(out, (int64_t) T * w.n_out, w.s2);
+            return;
+        }
         if (T > kGemmT) gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
         else mmq(w, q, out, T);
     }
@@ -895,6 +1770,77 @@ struct Engine {
         mm(L.ssm_out, yg, y, T);
     }
 
+    /// attention()'s cache half over the quantized KV (kv_fmt 1 / 2): store, then the prompt's FP16 GEMMs over
+    /// dequantized slices of kKvSlice cells (scores slice by slice, values accumulated with beta 1) or the decode's
+    /// split-K kernels.  qx / kx / vx in, att out.
+    void attention_q(int li, int T, int64_t p0, const int32_t* dpos, float scale) {
+        const Geo& g = m->g;
+        const int H = g.H, HKV = g.HKV;
+        const bool q4 = kv_fmt == 2;
+        uint8_t *Kq = kq[(size_t) li], *Vq = vq[(size_t) li];
+        __half *Ks = ks[(size_t) li], *Vs = vs[(size_t) li];
+        if (q4) k_kv_store_q<1><<<dim3(HKV, T), kHD, 0, st>>>(kx, vx, Kq, Ks, Vq, Vs, HKV, dpos, ctx);
+        else k_kv_store_q<0><<<dim3(HKV, T), kHD, 0, st>>>(kx, vx, Kq, Ks, Vq, Vs, HKV, dpos, ctx);
+        if (T > kGemmT) {
+            const int P = (int) p0 + T;
+            const int ldp = (P + 7) / 8 * 8;
+            const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
+            const int G = H / HKV;
+            const float one = 1.0f, zero = 0.0f;
+            auto deq = [&](const uint8_t* q, const __half* s, size_t cell0, int n, __half* out) {
+                if (q4) k_kv_deq<1><<<n, kHD, 0, st>>>(q, s, cell0, out);
+                else k_kv_deq<0><<<n, kHD, 0, st>>>(q, s, cell0, out);
+            };
+            k_to_f16<<<grid1((int64_t) T * H * kHD), kThreads, 0, st>>>(qx, q16, (int64_t) T * H * kHD);
+            for (int t0 = 0; t0 < T; t0 += tq) {
+                const int nt = std::min(tq, T - t0);
+                for (int kvh = 0; kvh < HKV; ++kvh) {
+                    const __half* Qh = q16 + ((size_t) t0 * H + kvh * G) * kHD;
+                    float* Sh = att_s + (size_t) kvh * G * nt * ldp;
+                    for (int c0 = 0; c0 < P; c0 += kKvSlice) {
+                        const int pc = std::min(kKvSlice, P - c0);
+                        deq(Kq, Ks, (size_t) kvh * ctx + c0, pc, kv_tk);
+                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, pc, nt, kHD, &one, kv_tk, CUDA_R_16F,
+                                                       kHD, 0, Qh, CUDA_R_16F, H * kHD, kHD, &zero, Sh + c0, CUDA_R_32F,
+                                                       ldp, (long long) nt * ldp, G, CUBLAS_COMPUTE_32F,
+                                                       CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                            std::fprintf(stderr, "strata-nh: attention scores GEMM failed\n");
+                            std::exit(1);
+                        }
+                    }
+                }
+                k_attn_softmax16<<<dim3(nt, H), kThreads, 0, st>>>(att_s, att_p16, ldp, nt, P, (int) p0 + t0, scale);
+                for (int kvh = 0; kvh < HKV; ++kvh) {
+                    const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldp;
+                    float* Oh = att + ((size_t) t0 * H + kvh * G) * kHD;
+                    for (int c0 = 0; c0 < P; c0 += kKvSlice) {
+                        const int pc = std::min(kKvSlice, P - c0);
+                        deq(Vq, Vs, (size_t) kvh * ctx + c0, pc, kv_tv);
+                        const float* beta = c0 == 0 ? &zero : &one;
+                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, kHD, nt, pc, &one, kv_tv, CUDA_R_16F,
+                                                       kHD, 0, Sh + c0, CUDA_R_16F, ldp, (long long) nt * ldp, beta, Oh,
+                                                       CUDA_R_32F, H * kHD, kHD, G, CUBLAS_COMPUTE_32F,
+                                                       CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                            std::fprintf(stderr, "strata-nh: attention values GEMM failed\n");
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        const int rows_per = att_rows / H;
+        for (int t0 = 0; t0 < T; t0 += rows_per) {
+            const int nt = std::min(rows_per, T - t0);
+            const int nc = (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
+            if (q4) k_attn_part_q<1><<<dim3(nc, nt * H), kThreads, 0, st>>>(qx, Kq, Ks, Vq, Vs, dpos, t0, H, HKV, ctx, scale,
+                                                                           n_chunk, pacc, pm, pl);
+            else k_attn_part_q<0><<<dim3(nc, nt * H), kThreads, 0, st>>>(qx, Kq, Ks, Vq, Vs, dpos, t0, H, HKV, ctx, scale,
+                                                                        n_chunk, pacc, pm, pl);
+            k_attn_merge<<<nt * H, kHD, 0, st>>>(pacc, pm, pl, dpos, t0, H, n_chunk, att);
+        }
+    }
+
     void attention(const Layer& L, int T, int64_t p0, const int32_t* dpos) {
         const Geo& g = m->g;
         const int H = g.H, HKV = g.HKV, li = L.idx;
@@ -902,8 +1848,13 @@ struct Engine {
         apply(L.wq, xq, qx, T);
         apply(L.wk, xq, kx, T);
         apply(L.wv, xq, vx, T);
-        k_kv_store<<<dim3(HKV, T), kHD, 0, st>>>(kx, vx, kc[(size_t) li], vc[(size_t) li], HKV, dpos, ctx);
         const float scale = 1.0f / sqrtf((float) kHD);
+        if (kv_fmt != 0) {
+            attention_q(li, T, p0, dpos, scale);
+            mm(L.wo, att, y, T);
+            return;
+        }
+        k_kv_store<<<dim3(HKV, T), kHD, 0, st>>>(kx, vx, kc[(size_t) li], vc[(size_t) li], HKV, dpos, ctx);
         if (T > kGemmT) {
             // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs per KV head over the FP16 cache, the causal
             // softmax in between; the queries in slices whose scores fit
@@ -958,10 +1909,10 @@ struct Engine {
     void moe(const Layer& Lr, int T) {
         const Geo& g = m->g;
         const Moe& M = Lr.moe;
-        const int mi = Lr.idx, N = g.N, Kp = g.top_k, LAT = g.LAT, FF = g.FF;
+        const int mi = Lr.idx, N = g.N, Kp = g.top_k, LAT = g.LAT;   // FF / E: this layer's (M.layer_ff / layer_e)
         const int n_ent = T * Kp;
-        f32mm(M.router, h, logits_r, N, g.E, T);
-        k_route<<<T, 512, 0, st>>>(logits_r, M.bias, g.E, Kp, g.w_scale, g.w_norm, ids, ewts);
+        f32mm(M.router, h, logits_r, N, M.layer_e, T);
+        k_route<<<T, 512, 0, st>>>(logits_r, M.bias, M.layer_e, Kp, g.w_scale, g.w_norm, ids, ewts);
         prep(h, N, T, xq);                     // (h's image serves the latent and the shared expert's up)
         apply(M.lat_down, xq, hl, T);
         const int32_t* prow = nullptr;
@@ -1097,7 +2048,7 @@ struct Engine {
             CK(cudaStreamSynchronize(st));
             Hy& Hh = hy[(size_t) mi];
             int b0 = 0;
-            for (int xid = 0; xid < g.E; ++xid) {
+            for (int xid = 0; xid < M.layer_e; ++xid) {
                 const int c = h_cnt[xid];
                 if (!warming) { Hh.score[(size_t) xid] += c; Hh.total[(size_t) xid] += c; }
                 const bool res = Hh.slot_of[(size_t) xid] >= 0;
@@ -1110,9 +2061,9 @@ struct Engine {
                     ++hy_streamed;
                 }
                 if (c > 0) {
-                    gemm.native((const uint16_t*) (xg16 + (size_t) b0 * LAT), M.L.gu_type, w, ubuf, c, FF, LAT);
-                    k_relu2_f16<<<grid1((int64_t) c * FF), kThreads, 0, st>>>(ubuf, hb16, (int64_t) c * FF);
-                    gemm.native((const uint16_t*) hb16, M.L.d_type, w + M.L.down_off, eparts + (size_t) b0 * LAT, c, LAT, FF);
+                    gemm.native((const uint16_t*) (xg16 + (size_t) b0 * LAT), M.L.gu_type, w, ubuf, c, M.layer_ff, LAT);
+                    k_relu2_f16<<<grid1((int64_t) c * M.layer_ff), kThreads, 0, st>>>(ubuf, hb16, (int64_t) c * M.layer_ff);
+                    gemm.native((const uint16_t*) hb16, M.L.d_type, w + M.L.down_off, eparts + (size_t) b0 * LAT, c, LAT, M.layer_ff);
                 }
                 if (!res) xs.done(item, st);
                 b0 += c;
@@ -1138,7 +2089,7 @@ struct Engine {
         for (int mi : mis) {
             const Moe& M = moe_layer(mi).moe;
             const Hy& Hh = hy[(size_t) mi];
-            for (int xid = 0; xid < m->g.E; ++xid)
+            for (int xid = 0; xid < M.layer_e; ++xid)
                 if (Hh.slot_of[(size_t) xid] < 0)
                     items.push_back({M.up_of(xid), M.down_of(xid), M.up_bytes, M.d_bytes});
         }
@@ -1175,6 +2126,7 @@ struct Engine {
             float* hout = last ? hmain : h;
             // the prefetch: the next sublayer is a MoE block in the rows path -> guess its experts now, upload them while
             // this sublayer runs
+            if (df) df_tap_layer(l, T);   // the drafter's context: the residual at this sublayer's input
             const bool pfn = pf_cap > 0 && T <= hybrid_t && !last && L.kind != Kind::Moe &&
                              m->layers[l + 1].kind == Kind::Moe;
             if (pfn) prefetch_begin(m->layers[l + 1], T);
@@ -1199,6 +2151,7 @@ struct Engine {
                 for (size_t l = 0; l < nl; ++l) std::fwrite(dump_buf.data() + (l * (size_t) T + t) * N, 4, (size_t) N, dump_f);
         }
         if (T > hybrid_t) xs.finish();
+        if (df) df_context(T, p0);
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
     void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
@@ -1248,13 +2201,12 @@ struct Engine {
     void rebalance(int max_swaps) {
         static const bool off = std::getenv("STRATA_NH_FIXED_SLOTS") != nullptr;
         if (off || warming) return;
-        const int ne = m->g.E;
         int left = max_swaps;
         CK(cudaStreamSynchronize(st));
         for (size_t mi = 0; mi < hy.size() && left > 0; ++mi) {
             Hy& Hh = hy[mi];
             const Moe& M = moe_layer((int) mi).moe;
-            const int S_ = M.n_slots;
+            const int S_ = M.n_slots, ne = M.layer_e;   // this layer's experts only
             if (S_ <= 0 || S_ >= ne) continue;
             std::vector<int> order((size_t) ne);
             for (int x_ = 0; x_ < ne; ++x_) order[(size_t) x_] = x_;
@@ -1283,7 +2235,7 @@ struct Engine {
                 ++hy_swaps;
                 changed = true;
             }
-            if (changed) CK(cudaMemcpyAsync(Hh.slot_of_d, Hh.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st));
+            if (changed) CK(cudaMemcpyAsync(Hh.slot_of_d, Hh.slot_of.data(), Hh.slot_of.size() * 4, cudaMemcpyHostToDevice, st));
             for (double& v : Hh.score) v *= 0.5;
             CK(cudaStreamSynchronize(st));   // slot_of's host copy is pageable
         }
@@ -1309,6 +2261,7 @@ struct Engine {
                 forward_mtp(T, pos, seeds, false);
             }
             CK(cudaMemcpyAsync(hlast, hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            if (df) CK(cudaMemcpyAsync(df_anchor, df_g + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             pos += T;
             CK(cudaStreamSynchronize(st));
             on_chunk(i + T);
@@ -1385,6 +2338,11 @@ struct Engine {
             std::vector<int32_t> fix, drafts;
             int32_t picks[16];
             spec_step(filler, fix, mtp_d, drafts, picks);
+        }
+        if (df) {
+            std::vector<int32_t> drafts;
+            int32_t picks[16];
+            dflash_step(filler, drafts, picks);
         }
         CK(cudaStreamSynchronize(st));
         warming = false;
@@ -1468,11 +2426,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
     for (Layer& L : m.layers)
         if (L.kind == Kind::Moe) all.push_back(&L.moe);
     if (m.has_mtp) all.push_back(&m.mtp_moe.moe);
-    size_t per_slot = 0, max_stride = 0, total = 0;
+    size_t max_stride = 0, total = 0;
     for (Moe* M : all) {
-        per_slot += M->stride;
         max_stride = std::max(max_stride, M->stride);
-        total += (size_t) g.E * M->stride;
+        total += (size_t) M->layer_e * M->stride;   // each layer's own expert count (Bolt: 240-496)
     }
     // ---- the pinned arena
     bool have_arena = false;
@@ -1508,19 +2465,23 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
             }
             if (base != nullptr) {
                 size_t off = 0;
+                std::vector<int> first;   // the item index of each layer's expert 0
+                int n_items = 0;
                 for (Moe* M : all) {
                     M->host = base + off;
-                    off += (size_t) g.E * M->stride;
+                    off += (size_t) M->layer_e * M->stride;
+                    first.push_back(n_items);
+                    n_items += M->layer_e;
                 }
                 // filled by 6 threads (from the page cache, or the disk on a cold start)
                 std::atomic<int> next{0};
-                const int n_items = (int) all.size() * g.E;
                 std::vector<std::thread> ts;
                 for (int k = 0; k < 6; ++k)
                     ts.emplace_back([&] {
                         for (int i; (i = next.fetch_add(1)) < n_items;) {
-                            Moe& M = *all[(size_t) (i / g.E)];
-                            const int e = i % g.E;
+                            const size_t li = (size_t) (std::upper_bound(first.begin(), first.end(), i) - first.begin() - 1);
+                            Moe& M = *all[li];
+                            const int e = i - first[li];
                             uint8_t* dst = M.host + (size_t) e * M.stride;
                             std::memcpy(dst, M.src_up + (size_t) e * M.up_bytes, M.up_bytes);
                             std::memcpy(dst + M.L.down_off, M.src_down + (size_t) e * M.d_bytes, M.d_bytes);
@@ -1550,27 +2511,66 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
     CK(cudaMemGetInfo(&fr, &tot));
     const size_t reserve = (size_t) std::max(256, reserve_mib) << 20;   // --vram-reserve-mib (the server's: 700)
     const size_t budget = vram_gib >= 0 ? (size_t) (vram_gib * (double) (1ull << 30)) : (fr > reserve ? fr - reserve : 0);
-    int S_ = slots > 0 ? std::min(g.E, slots) : (int) std::min<size_t>((size_t) g.E, budget / std::max<size_t>(per_slot, 1));
+    // the same slot count S for every layer, capped at the layer's own experts (a 240-expert layer never takes more
+    // than 240): the largest S whose capped sum fits the budget
+    auto cost = [&](int s) {
+        size_t c = 0;
+        for (Moe* M : all) c += (size_t) std::min(s, M->layer_e) * M->stride;
+        return c;
+    };
+    int S_ = 0;
+    if (slots > 0) S_ = std::min(g.E, slots);
+    else {
+        int lo = 0, hi = g.E;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) / 2;
+            if (cost(mid) <= budget) lo = mid; else hi = mid - 1;
+        }
+        S_ = lo;
+    }
     if (S_ < 0) S_ = 0;
+    size_t used = 0;
     std::vector<std::vector<double>> prof;
     const bool have_prof = !profile.empty() && load_profile(profile, (int) all.size(), g.E, prof);
     if (!profile.empty())
         std::fprintf(stderr, "strata-nh: expert profile %s: %s\n", profile.c_str(), have_prof ? "loaded" : "not usable, slots start at 0 .. S-1");
+
+    // ---- profile-mass slot allocation (STRATA_NH_MASS_SLOTS=1)
+    // Start with the profile's hottest experts globally, normalized by each layer's slot size. This spends
+    // bytes where they remove the most predicted CPU work instead of assuming a uniform slot count is best.
+    // Falls back to uniform S_ unless explicitly enabled with a usable profile.
+    const bool mass_slots = have_prof && std::getenv("STRATA_NH_MASS_SLOTS") != nullptr &&
+                            std::string(std::getenv("STRATA_NH_MASS_SLOTS")) != "0";
+    std::vector<int> layer_slots(all.size(), S_);
+    if (mass_slots) {
+        std::vector<strata::nemotron_h::ProfiledLayer> plan_layers;
+        plan_layers.reserve(all.size());
+        for (size_t mi = 0; mi < all.size(); ++mi)
+            plan_layers.push_back({all[mi]->stride, all[mi]->layer_e, &prof[mi]});
+        layer_slots = strata::nemotron_h::profile_slot_plan(plan_layers, budget);
+        size_t assigned = 0;
+        for (size_t mi = 0; mi < all.size(); ++mi) assigned += (size_t) layer_slots[mi] * all[mi]->stride;
+        std::fprintf(stderr, "strata-nh: profile-mass slot allocation: total budget %zu MiB, assigned %zu MiB\n",
+                     budget >> 20, assigned >> 20);
+    }
+
     E.hy.resize(all.size());
     for (size_t mi = 0; mi < all.size(); ++mi) {
         Moe& M = *all[mi];
-        M.n_slots = S_;
-        CK(cudaMalloc(&M.slots, M.stride * (size_t) std::max(S_, 1) + kTail));
-        CK(cudaMemset(M.slots, 0, M.stride * (size_t) std::max(S_, 1) + kTail));
-        std::vector<int> order((size_t) g.E);
-        for (int x = 0; x < g.E; ++x) order[(size_t) x] = x;
+        const int Sl = mass_slots ? layer_slots[mi] : std::min(S_, M.layer_e);
+        M.n_slots = Sl;
+        used += (size_t) Sl * M.stride;
+        CK(cudaMalloc(&M.slots, M.stride * (size_t) std::max(Sl, 1) + kTail));
+        CK(cudaMemset(M.slots, 0, M.stride * (size_t) std::max(Sl, 1) + kTail));
+        std::vector<int> order((size_t) M.layer_e);   // only this layer's experts (the tables stay g.E wide)
+        for (int x = 0; x < M.layer_e; ++x) order[(size_t) x] = x;
         if (have_prof)
             std::stable_sort(order.begin(), order.end(),
                              [&](int a, int b) { return prof[mi][(size_t) a] > prof[mi][(size_t) b]; });
         Engine::Hy& H = E.hy[mi];
         H.slot_of.assign((size_t) g.E, -1);
-        H.exp_in_slot.assign((size_t) S_, 0);
-        for (int s = 0; s < S_; ++s) {
+        H.exp_in_slot.assign((size_t) Sl, 0);
+        for (int s = 0; s < Sl; ++s) {
             const int x = order[(size_t) s];
             H.slot_of[(size_t) x] = s;
             H.exp_in_slot[(size_t) s] = x;
@@ -1606,7 +2606,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
     CK(cudaDeviceSynchronize());
     std::fprintf(stderr, "strata-nh: hybrid experts: %d of %d per layer in VRAM (%.2f GiB of %.2f GiB), a batch of <= %d rows "
                  "on the GPU + %d CPU threads (PCIe share %.2f, up to %d experts; prefetch %d), bigger chunks streamed through "
-                 "%d buffers (%.2f GiB); %.1f s\n", S_, g.E, (double) S_ * per_slot / (1 << 30), (double) total / (1 << 30),
+                 "%d buffers (%.2f GiB); %.1f s\n", S_, g.E, (double) used / (1 << 30), (double) total / (1 << 30),
                  E.hybrid_t, E.pool->threads(), E.pcie_frac, E.pcie_cap, E.pf_cap, E.xs.nr,
                  (double) E.xs.nr * max_stride / (1 << 30), ms_since(t0) / 1000.0);
     (void) err;
@@ -1880,7 +2880,7 @@ int serve(Engine& E) {
         const auto d0 = Clock::now();
         long long produced = 0, offered = 0, accepted = 0;
         const char* finish = "length";
-        const bool spec = E.mtp_d > 0 && !smp.needs_logits();
+        const bool spec = (E.mtp_d > 0 || E.df) && !smp.needs_logits();
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         int nx = smp.needs_logits() ? -1 : E.greedy();
@@ -1901,9 +2901,9 @@ int serve(Engine& E) {
                 return true;
             };
             if (!emit(nx)) break;
-            if (spec && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
-                offered += E.mtp_d;
+            if (spec && E.pos + (E.df ? E.df->block : E.mtp_d + 1) <= E.ctx) {
+                const int a = E.df ? E.dflash_step(nx, drafts, picks) : E.spec_step(nx, fix, E.mtp_d, drafts, picks);
+                offered += E.df ? (long long) drafts.size() : E.mtp_d;
                 accepted += a;
                 live.push_back(nx);
                 fix.assign(drafts.begin(), drafts.begin() + a);
@@ -1942,7 +2942,9 @@ int strata::nemotron_h::run(int argc, char** argv) {
     int expert_slots = 0, ring = 64, reserve_mib = 1024, pcie_max = 48, prefetch = 0;
     float pcie_frac = 0.f;
     bool arena = true;
-    std::string profile, profile_save;
+    std::string profile, profile_save, dflash_path, tokens_file;
+    int dflash_n = 7;
+    int kv_fmt = 0;   // --kv
     int adapt_every = 32, adapt_swaps = 8;
     double expert_vram = -1.0;
     bool warm = true, serve_mode = false, pin = false;
@@ -1974,6 +2976,9 @@ int strata::nemotron_h::run(int argc, char** argv) {
             else std::fprintf(stderr, "strata-nh: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N drafts)\n",
                               v.c_str());
         }
+        else if (a == "--dflash") dflash_path = next();
+        else if (a == "--dflash-n") dflash_n = std::atoi(next().c_str());
+        else if (a == "--tokens-file") tokens_file = next();
         else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
@@ -1988,6 +2993,16 @@ int strata::nemotron_h::run(int argc, char** argv) {
         else if (a == "--adapt-swaps") adapt_swaps = std::max(0, std::atoi(next().c_str()));
         else if (a == "--expert-profile-save") profile_save = next();
         else if (a == "--vram-reserve-mib") reserve_mib = std::atoi(next().c_str());
+        else if (a == "--nvfp4") {   // native: keep NVFP4 matrices NVFP4; q8 (default): transcode to Q8_0
+            const std::string v = next();
+            if (v != "native" && v != "q8") { std::fprintf(stderr, "strata-nh: --nvfp4 takes native or q8\n"); return 2; }
+            g_nvfp4_native = v == "native";
+        }
+        else if (a == "--kv") {   // the attention KV cache: fp16 (default), q8_0, q4_0
+            const std::string v = next();
+            kv_fmt = v == "fp16" || v == "f16" ? 0 : v == "q8_0" || v == "q8" ? 1 : v == "q4_0" || v == "q4" ? 2 : -1;
+            if (kv_fmt < 0) { std::fprintf(stderr, "strata-nh: --kv takes fp16, q8_0 or q4_0\n"); return 2; }
+        }
         else if (a == "--vision") {}   // the server's: images come as GENI requests, which this engine always takes
         else if (serve_mode && a.rfind("--", 0) == 0) {
             const bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
@@ -1998,8 +3013,9 @@ int strata::nemotron_h::run(int argc, char** argv) {
             std::fprintf(stderr,
                          "usage: strata-nh --model GGUF [--max-context 32768] [--chunk 1024] [--mtp N] [--expert-vram GiB]\n"
                          "       [--expert-slots N] [--hybrid-rows 64] [--cpu-threads N] [--stream-ring 64] [--pin-experts]\n"
-                         "       [--vram-reserve-mib 1024] [--pcie-frac 0] [--pcie-max 48] [--prefetch 0] [--no-arena]\n"
+                         "       [--kv fp16|q8_0|q4_0] [--nvfp4 q8|native] [--vram-reserve-mib 1024] [--pcie-frac 0] [--pcie-max 48] [--prefetch 0] [--no-arena]\n"
                          "       [--expert-profile F] [--expert-profile-save F] [--adapt-every 32] [--adapt-swaps 8]\n"
+                         "       [--dflash DRAFTER.gguf] [--dflash-n 7] [--tokens-file F (ids; the bench's prompt)]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] [--dump-layers F] |\n"
                          "        --bench-pp N --bench-tg N)\n");
             return 2;
@@ -2020,6 +3036,20 @@ int strata::nemotron_h::run(int argc, char** argv) {
         std::fprintf(stderr, "strata-nh: %s\n", e.what());
         return 1;
     }
+    Dflash drafter;
+    if (!dflash_path.empty()) {
+        if (mtp_d > 0) { std::fprintf(stderr, "strata-nh: --dflash and --mtp are exclusive\n"); return 2; }
+        try {
+            if (!load_dflash(dflash_path, m, drafter, err)) { std::fprintf(stderr, "strata-nh: %s\n", err.c_str()); return 1; }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-nh: --dflash: %s\n", e.what());
+            return 1;
+        }
+        if (dflash_n < 1 || dflash_n > drafter.block - 1) {
+            std::fprintf(stderr, "strata-nh: --dflash-n takes 1 .. %d\n", drafter.block - 1);
+            return 2;
+        }
+    }
     Engine E;
     E.hybrid_t = std::max(1, std::min(hybrid_rows, chunk));
     E.pcie_frac = std::max(0.f, std::min(1.f, pcie_frac));
@@ -2029,7 +3059,13 @@ int strata::nemotron_h::run(int argc, char** argv) {
     E.adapt_every = adapt_every;
     E.adapt_swaps = adapt_swaps;
     (void) pin;
+    E.kv_fmt = kv_fmt;
     E.init(m, ctx, chunk);
+    if (!dflash_path.empty()) {
+        E.df = &drafter;
+        E.df_n = dflash_n;
+        E.init_dflash();
+    }
     if (!place_experts(m, E, expert_vram, cpu_threads, expert_slots, ring, arena, reserve_mib, profile, err)) {
         std::fprintf(stderr, "strata-nh: %s\n", err.c_str());
         return 1;
@@ -2039,6 +3075,12 @@ int strata::nemotron_h::run(int argc, char** argv) {
         ~Report() {
             const long long n = E.hy_cpu + E.hy_gpu + E.tr_pcie + E.tr_pf_hit;
             auto pc = [&](long long v) { return n ? 100.0 * v / n : 0.0; };
+            if (E.df && E.df_steps > 0)
+                std::fprintf(stderr, "strata-nh: DFlash: %lld steps, %lld of %lld drafts accepted (%.1f%%, %.2f tokens a step); "
+                             "draft %.1f ms a step, verify %.1f ms a step; drafter VRAM %.2f GiB\n", E.df_steps, E.df_accepted,
+                             E.df_offered, 100.0 * E.df_accepted / std::max(1LL, E.df_offered),
+                             1.0 + (double) E.df_accepted / E.df_steps, E.df_draft_ms / E.df_steps, E.df_verify_ms / E.df_steps,
+                             (double) E.df_vram / (1 << 30));
             std::fprintf(stderr, "strata-nh: row entries %lld: resident %.1f%%, prefetched %.1f%% (%lld experts sent), PCIe share "
                          "%.1f%%, CPU %.1f%% (%.0f ms; route wait %.0f ms); %lld experts streamed, %lld slot replacements\n", n,
                          pc(E.hy_gpu), pc(E.tr_pf_hit), E.tr_pf_sent, pc(E.tr_pcie), pc(E.hy_cpu), E.hy_cpu_ms,
@@ -2056,6 +3098,16 @@ int strata::nemotron_h::run(int argc, char** argv) {
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
         std::mt19937 rng(1234);
         for (auto& t : toks) t = (int32_t) (1000 + rng() % 100000u);
+        if (!tokens_file.empty()) {   // a real prompt: the file's ids, repeated / cut to bench_pp
+            std::ifstream f(tokens_file);
+            const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            std::string flat = all;
+            for (char& c : flat) if (c == '\n' || c == '[' || c == ']' || c == '\r') c = ' ';
+            const std::vector<int32_t> ids = parse_ids(flat.c_str());
+            if (ids.empty()) { std::fprintf(stderr, "strata-nh: --tokens-file %s has no ids\n", tokens_file.c_str()); return 2; }
+            for (size_t i = 0; i < toks.size(); ++i) toks[i] = ids[i % ids.size()];
+            std::fprintf(stderr, "strata-nh: bench prompt: %zu ids from %s\n", ids.size(), tokens_file.c_str());
+        }
         for (int rep = 0; rep < 2; ++rep) {
             E.reset();
             const auto t0 = Clock::now();
@@ -2064,14 +3116,31 @@ int strata::nemotron_h::run(int argc, char** argv) {
             const double pp_ms = ms_since(t0);
             const auto t1 = Clock::now();
             int nx = E.greedy();
-            for (int i = 0; i < bench_tg; ++i) {
-                const int32_t one = nx;
-                E.process(&one, 1, [](int64_t) {});
-                nx = E.greedy();
+            std::vector<int32_t> gen;
+            if (E.df) {
+                std::vector<int32_t> drafts;
+                int32_t picks[16];
+                while ((int) gen.size() < bench_tg) {
+                    gen.push_back(nx);
+                    const int a = E.dflash_step(nx, drafts, picks);
+                    for (int i = 0; i < a; ++i) gen.push_back(drafts[(size_t) i]);
+                    nx = picks[a];
+                }
+            } else {
+                for (int i = 0; i < bench_tg; ++i) {
+                    gen.push_back(nx);
+                    const int32_t one = nx;
+                    E.process(&one, 1, [](int64_t) {});
+                    nx = E.greedy();
+                }
             }
             const double tg_ms = ms_since(t1);
+            const int n_tg = (int) gen.size();
+            std::printf("bench %d gen:", rep);
+            for (int t : gen) std::printf(" %d", t);
+            std::printf("\n");
             std::printf("bench %d: pp%d %.1f tok/s, tg%d %.2f tok/s\n", rep, (int) toks.size(),
-                        (double) toks.size() / (pp_ms / 1000.0), bench_tg, bench_tg > 0 ? (double) bench_tg / (tg_ms / 1000.0) : 0.0);
+                        (double) toks.size() / (pp_ms / 1000.0), n_tg, n_tg > 0 ? (double) n_tg / (tg_ms / 1000.0) : 0.0);
             std::fflush(stdout);
         }
         return 0;
@@ -2087,6 +3156,27 @@ int strata::nemotron_h::run(int argc, char** argv) {
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
     const double pp_ms = ms_since(t0);
     const auto t1 = Clock::now();
+    if (E.df && forced.empty() && !ff) {
+        std::vector<int32_t> drafts;
+        int32_t picks[16];
+        int nx = E.greedy();
+        while ((int) gen.size() < n_gen) {
+            gen.push_back(nx);
+            if ((int) gen.size() >= n_gen) break;
+            const int a = E.dflash_step(nx, drafts, picks);
+            for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
+            nx = picks[a];
+        }
+        gen.resize((size_t) n_gen);
+        std::printf("gen:");
+        for (int t : gen) std::printf(" %d", t);
+        std::printf("\n");
+        std::fprintf(stderr, "strata-nh: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.2f tok/s), DFlash %d drafts: "
+                     "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), ms_since(t1),
+                     gen.size() / (ms_since(t1) / 1000.0), E.df_n, E.df_accepted, E.df_offered,
+                     E.df_offered ? 100.0 * E.df_accepted / E.df_offered : 0.0);
+        return 0;
+    }
     if (E.mtp_d > 0 && forced.empty() && !ff) {
         long long offered = 0, accepted = 0;
         std::vector<int32_t> fix, drafts;
