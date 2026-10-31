@@ -964,6 +964,8 @@ public:
         uint64_t pf_demand = 0;                              ///< blobs the layer asked for that the workers were handed
         uint64_t pf_jobs = 0, pf_read_blobs = 0, pf_resident_skips = 0, pf_dropped = 0;   ///< prefetch workers
         uint64_t pf_used = 0, pf_unused = 0;                 ///< prefetched blobs a layer then used / never used
+        static constexpr int kPfRanks = 12;                  ///< ranks counted below (the look-ahead's best-first order); later ranks join the last
+        uint64_t pf_rank_ahead[kPfRanks] = {}, pf_rank_used[kPfRanks] = {};   ///< read ahead / then used, by the prediction's rank
         uint64_t crit_us = 0;                                ///< wall time the decode waited on file reads (prefetch + staged_blob)
         uint64_t crit_n = 0;
         // 149-prefetch: the read-ahead's bytes and what came of them
@@ -1162,6 +1164,7 @@ private:
     double io_target_ = 0.5;                          ///< STRATA_IO_PF_TARGET: the used share the feedback aims at (0: no feedback)
     std::atomic<uint64_t> io_epoch_{0};                ///< the decode's layer clock (begin_layer), read by the workers
     std::unique_ptr<std::atomic<uint8_t>[]> pf_mark_;  ///< per (layer, expert): read ahead, not yet asked for (fill mode)
+    std::atomic<uint64_t> io_pf_rank_ahead_[12] = {}, io_pf_rank_used_[12] = {};   ///< per-rank read-ahead accounting (IoCounters::kPfRanks)
     std::atomic<uint64_t> io_pf_bytes_{0}, io_pf_used_bytes_{0}, io_pf_late_{0}, io_pf_rej_conf_{0}, io_pf_rej_budget_{0};
     uint64_t io_budget_now() const;                    ///< (io_mu_ held) the per-window budget in bytes
     void io_window_tick();                             ///< begin_layer: a new decode window starts at layer 0
@@ -1177,7 +1180,7 @@ private:
     /// `exact` false: four sampled pages (a blob is cached when they are; a handful of syscalls, not hundreds of pages' walk).
     uint64_t cached_bytes(int64_t layer, int64_t expert, uint64_t& total, bool exact = true) const;
     void io_worker();
-    void io_enqueue(int64_t layer, int64_t expert, bool ahead = false);   ///< ahead: a prediction (warm), not a layer's demand
+    void io_enqueue(int64_t layer, int64_t expert, bool ahead = false, int rank = 0);   ///< ahead: a prediction (warm; rank = its place in the prediction, best 0), not a layer's demand
     static constexpr int32_t kIoAhead = 1 << 30;      ///< io_q_: the expert field's flag for a prediction
     void io_stop();
     const uint8_t* io_blob(int64_t layer, int64_t expert);

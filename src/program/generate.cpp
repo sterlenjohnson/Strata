@@ -15433,6 +15433,18 @@ int main(int argc, char** argv) {
                                      (unsigned long long) (ic.pf_dropped - ic_prev.pf_dropped),
                                      (double) (ic.crit_us - ic_prev.crit_us) / 1e3,
                                      (unsigned long long) (ic.crit_n - ic_prev.crit_n));
+                    if (src.io_prefetch()) {   // the look-ahead's hit rate by rank: used / read ahead (rank 0 = its best guess)
+                        std::string ranks;
+                        for (int r = 0; r < strata::core::FileExpertSource::IoCounters::kPfRanks; ++r) {
+                            const unsigned long long ah = ic.pf_rank_ahead[r] - ic_prev.pf_rank_ahead[r];
+                            const unsigned long long us = ic.pf_rank_used[r] - ic_prev.pf_rank_used[r];
+                            if (ah == 0 && us == 0) continue;
+                            char b[48];
+                            std::snprintf(b, sizeof(b), " r%d %llu/%llu", r, us, ah);
+                            ranks += b;
+                        }
+                        if (!ranks.empty()) std::fprintf(stderr, "; read-ahead used/read by rank:%s", ranks.c_str());
+                    }
                     if (src.io_prefetch() && src.gate_on())   // 149 STRATA_IO_PF_GATE: the decode's held share, the gate
                         std::fprintf(stderr, "; decode gate: cache room %.2f of the experts, read-ahead used %.0f%%, page cache "
                                              "held %.0f%% of the decode's reads (EWMA), %s, closed in %lld windows so far, %lld flips",

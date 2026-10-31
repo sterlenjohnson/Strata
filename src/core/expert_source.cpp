@@ -1029,6 +1029,10 @@ FileExpertSource::IoCounters FileExpertSource::io_counters() const {
     c.pf_dropped = io_pf_dropped_.load(std::memory_order_relaxed);
     c.pf_used = io_pf_used_.load(std::memory_order_relaxed);
     c.pf_unused = io_pf_unused_.load(std::memory_order_relaxed);
+    for (int r = 0; r < IoCounters::kPfRanks; ++r) {
+        c.pf_rank_ahead[r] = io_pf_rank_ahead_[r].load(std::memory_order_relaxed);
+        c.pf_rank_used[r] = io_pf_rank_used_[r].load(std::memory_order_relaxed);
+    }
     c.crit_us = io_crit_us_.load(std::memory_order_relaxed);
     c.crit_n = io_crit_n_.load(std::memory_order_relaxed);
     c.pf_bytes = io_pf_bytes_.load(std::memory_order_relaxed);
@@ -1185,14 +1189,14 @@ void FileExpertSource::io_stop() {
     io_quit_ = false;
 }
 
-void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
+void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead, int rank) {
     {
         std::lock_guard<std::mutex> lk(io_mu_);
         if (io_q_.size() >= 512) {   // the predictions run ahead of the reads: the oldest are the stalest
             io_q_.pop_front();
             io_pf_dropped_.fetch_add(1, std::memory_order_relaxed);
         }
-        io_q_.emplace_back((int32_t) layer, (int32_t) expert | (ahead ? kIoAhead : 0));
+        io_q_.emplace_back((int32_t) layer, (int32_t) expert | (ahead ? kIoAhead : 0) | ((rank & 63) << 24));   // expert < 2^24, rank in bits 24-29
     }
     io_cv_.notify_one();
 }
@@ -1203,6 +1207,7 @@ void FileExpertSource::io_worker() {
     strata::platform::name_this_thread("strata-io");
     for (;;) {
         int32_t layer, expert;
+        int rank = 0;        // its place in the prediction it came from (best first)
         bool ahead = true;   // a prediction (marked for the used / unused count), not a layer's own demand read
         {
             std::unique_lock<std::mutex> lk(io_mu_);
@@ -1237,7 +1242,8 @@ void FileExpertSource::io_worker() {
             } else {
                 if (io_q_.empty()) continue;
                 layer = io_q_.back().first;   // the newest prediction first: it is the layer that comes next
-                expert = io_q_.back().second & ~kIoAhead;
+                expert = io_q_.back().second & 0xFFFFFF;
+                rank = (io_q_.back().second >> 24) & 63;
                 ahead = (io_q_.back().second & kIoAhead) != 0;
                 io_q_.pop_back();
             }
@@ -1310,7 +1316,10 @@ void FileExpertSource::io_worker() {
             }
             if (any) {
                 io_pf_blobs_.fetch_add(1, std::memory_order_relaxed);
-                if (pf_mark_ && ahead) pf_mark_[index].store(1, std::memory_order_relaxed);   // read ahead: scored at the demand
+                if (pf_mark_ && ahead) {   // read ahead: scored at the demand, with its rank (mark = 1 + rank)
+                    pf_mark_[index].store((uint8_t) (1 + rank), std::memory_order_relaxed);
+                    io_pf_rank_ahead_[std::min(rank, 11)].fetch_add(1, std::memory_order_relaxed);
+                }
                 note_rate(got);
             }
             else io_pf_skips_.fetch_add(1, std::memory_order_relaxed);
@@ -1643,6 +1652,7 @@ void FileExpertSource::close() {
     file_us_.store(0);
     io_cached_.store(0); io_uncached_.store(0); io_pread_bytes_.store(0); io_pread_us_.store(0); io_pread_n_.store(0);
     io_pf_jobs_.store(0); io_pf_blobs_.store(0); io_pf_skips_.store(0); io_pf_dropped_.store(0);
+    for (int r = 0; r < 12; ++r) { io_pf_rank_ahead_[r].store(0); io_pf_rank_used_[r].store(0); }
     io_pf_used_.store(0); io_pf_unused_.store(0); io_crit_us_.store(0); io_crit_n_.store(0);
 #if defined(_WIN32)
     if (base_ != nullptr && !unmapped_) UnmapViewOfFile((LPCVOID) base_);
@@ -2162,7 +2172,9 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
             const int64_t e = experts[i];
             if (e < 0 || e >= n_expert_) continue;
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
-            if (pf_mark_ && pf_mark_[index].exchange(0, std::memory_order_relaxed)) {   // 149-prefetch: read ahead, now asked for
+            const uint8_t pf_m = pf_mark_ ? pf_mark_[index].exchange(0, std::memory_order_relaxed) : (uint8_t) 0;
+            if (pf_m) {   // 149-prefetch: read ahead, now asked for
+                io_pf_rank_used_[std::min((int) pf_m - 1, 11)].fetch_add(1, std::memory_order_relaxed);
                 io_pf_used_.fetch_add(1, std::memory_order_relaxed);
                 io_pf_used_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
             }
@@ -3038,7 +3050,7 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
         if (warm_stamp_) warm_stamp_[index].store(stamp, std::memory_order_relaxed);
         warm_count_.fetch_add(1, std::memory_order_relaxed);
         if (io_pf_ && direct_.empty() && gate_open()) {   // read it ahead with pread on the I/O threads (instead of an madvise hint)
-            if (io_ahead_) io_enqueue(layer, e, true);
+            if (io_ahead_) io_enqueue(layer, e, true, (int) j);
             continue;
         }
         if (role_ptr_.empty() || unmapped_) continue;
