@@ -37,3 +37,10 @@ with and without the flag (greedy, 256 tokens, cold = first request).
 - Per-rank use statistics for the router look-ahead (InferSSD keeps predicted/novel/issued per rank), to narrow the
   read-ahead to ranks that pay.
 - Not touched: the n-gram/PLE table reader (`direct_file.cpp`, O_DIRECT thread pool).
+
+## Related changes on this branch
+
+- Per-rank read-ahead accounting (log line `read-ahead used/read by rank`), from InferSSD's per-rank prefetch statistics.
+- Equal-size prefill chunks on by default (`STRATA_PREFILL_EQUAL=0` turns it off), from Avalon's equal `-b/-ub`
+  batches: +11% prefill on ~18k-token prompts (951/941 -> 1053/1059 tok/s, 2 runs each), decode unchanged.
+  The chunk geometry changes the rounding, so the logits can differ in the last bits.
