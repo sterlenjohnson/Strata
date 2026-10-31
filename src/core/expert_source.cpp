@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/platform/ring_reader.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -1262,7 +1263,39 @@ void FileExpertSource::io_worker() {
             const int ns = spans(layer, expert, sp);
             bool any = false;
             uint64_t got = 0;
-            for (int i = 0; i < ns; ++i) {
+            bool ring_done = false;
+            if (strata::platform::ring_enabled()) {   // STRATA_IO_URING=1: every uncached range of the expert in one batch
+                strata::platform::RingRead rr[3];
+                uint64_t at[3];
+                int nr = 0;
+                uint64_t need = 0;
+                for (int i = 0; i < ns; ++i) {
+                    if (sp[i].fd < 0 || resident_sampled_n(sp[i].p, sp[i].n)) continue;
+                    at[nr] = need;
+                    rr[nr].fd = sp[i].fd;
+                    rr[nr].off = sp[i].off;
+                    rr[nr].len = sp[i].n;
+                    need += sp[i].n;
+                    ++nr;
+                }
+                if (nr > 0) {
+                    if (scratch.size() < need) scratch.resize((size_t) need);
+                    for (int k = 0; k < nr; ++k) rr[k].dst = scratch.data() + at[k];
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (strata::platform::ring_read_batch(rr, (size_t) nr)) {
+                        io_pread_bytes_.fetch_add(need, std::memory_order_relaxed);
+                        io_pread_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                                               std::memory_order_relaxed);
+                        io_pread_n_.fetch_add((uint64_t) nr, std::memory_order_relaxed);
+                        any = true;
+                        got += need;
+                        ring_done = true;
+                    }
+                } else {
+                    ring_done = true;   // everything was cached: nothing to read
+                }
+            }
+            for (int i = 0; i < ns && !ring_done; ++i) {
                 if (sp[i].fd < 0 || resident_sampled_n(sp[i].p, sp[i].n)) continue;
                 if (scratch.size() < sp[i].n) scratch.resize((size_t) sp[i].n);
                 const auto t0 = std::chrono::steady_clock::now();
@@ -1743,8 +1776,38 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
     if (io_pf_ || io_stats_) {   // count what the page cache holds; with io prefetch, read what it does not with pread
         Span sp[3];
         const int ns = spans(layer, expert, sp);
+        bool ring_read[3] = {false, false, false};   // STRATA_IO_URING=1: ranges the ring already read into dst
+        uint64_t res_pre[3] = {0, 0, 0};             // page-cache residency BEFORE any read: the gate's statistics
+        for (int i = 0; i < ns; ++i) res_pre[i] = resident_in(sp[i].p, sp[i].n);
+        if (io_pf_ && strata::platform::ring_enabled()) {
+            strata::platform::RingRead rr[3];
+            int idx[3];
+            int nr = 0;
+            const bool dec0 = in_decode();
+            if (!(dec0 && !gate_open())) {
+                for (int i = 0; i < ns; ++i) {
+                    if (sp[i].fd < 0 || res_pre[i] >= sp[i].n) continue;
+                    rr[nr] = {sp[i].fd, sp[i].off, sp[i].n, dst + sp[i].at};
+                    idx[nr++] = i;
+                }
+            }
+            if (nr > 0) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (strata::platform::ring_read_batch(rr, (size_t) nr)) {
+                    uint64_t total = 0;
+                    for (int k = 0; k < nr; ++k) {
+                        ring_read[idx[k]] = true;
+                        total += sp[idx[k]].n;
+                    }
+                    io_pread_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                                           std::memory_order_relaxed);
+                    io_pread_n_.fetch_add((uint64_t) nr, std::memory_order_relaxed);
+                    io_pread_bytes_.fetch_add(total, std::memory_order_relaxed);
+                }
+            }
+        }
         for (int i = 0; i < ns; ++i) {
-            const uint64_t res = resident_in(sp[i].p, sp[i].n);
+            const uint64_t res = res_pre[i];
             io_cached_.fetch_add(res, std::memory_order_relaxed);
             io_uncached_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
             const bool dec = in_decode();
@@ -1752,6 +1815,7 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
                 gate_c_.fetch_add(res, std::memory_order_relaxed);
                 gate_u_.fetch_add(sp[i].n - res, std::memory_order_relaxed);
             }
+            if (ring_read[i]) continue;   // already in dst (the ring read it before the page cache was counted)
             if (io_pf_ && res < sp[i].n && sp[i].fd >= 0 && !(dec && !gate_open())) {
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = pread_full(sp[i].fd, dst + sp[i].at, sp[i].n, sp[i].off);
