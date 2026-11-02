@@ -10,8 +10,10 @@ Run-to-run noise is about +-3 tok/s; only trends that repeat across settings are
 | Change | Result |
 |---|---|
 | `--conversation-cache-mib 4096 --conversation-cache-slots 4` | returning ~18k-token prompt: first token 18.6 s -> 0.3-0.5 s (restore 45-53 ms, ~650 MB parked per conversation). Verified with two alternating conversations only. |
-| Equal-size prefill chunks, default on (`STRATA_PREFILL_EQUAL=0` disables) | cold ~18k prompts 1.5-1.8 s (8-10 %) faster |
+| Equal-size prefill chunks (see the row below: now off while the prompt cache is on) | cold ~18k prompts 1.5-1.8 s (8-10 %) faster |
 | `--adapt-every 32` -> `1` | decode 38.1 -> 46.4 tok/s, expert hit 70 % -> 90 % (see sweep) |
+| Equal-size prefill chunks **off** when the prompt cache is active (`STRATA_PREFILL_EQUAL=1` forces on) | they moved the 16,384-token periodic checkpoint: a request sharing an 18k prefix but ending differently found 0 cached tokens (17 s) instead of 16,384 (5.5 s). Cost: ~1.5 s on a cold 18k prompt. With a system prompt (root checkpoint) the shared part hits fully: 18 s -> 0.5 s. |
+| `STRATA_PREFILL_STREAM_MIN=2048` (default 1024), config `env` | coding-agent session switch (2 sessions, shared 18k system prompt, ~1.4k new tokens/turn): 5.6 s -> 3.1 s per turn; 4096/8192 same. Not measured for tails of 3-4k tokens. |
 | `expert_profile_save` (opt-in, learns from real requests) | enabled; gain not yet measured |
 
 `--adapt-every` sweep (average of four prompts): 96 -> 32.7 tok/s / 60 %; 32 -> 38.1 / 70 %; 16 -> 40.8 / 77 %;

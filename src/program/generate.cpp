@@ -7468,7 +7468,16 @@ int main(int argc, char** argv) {
     // STRATA_SPLIT_SMALL_OWN uses it too.  The chunk geometry changes the rounding, so the logits can differ in the last
     // bits from full chunks and a short last one.  Measured (Swift Flash-Next RCO IQ3_XXS, RTX 4060 Ti, --prefill 16384, ~18k
     // token prompts, 2 runs each): 951 / 941 tok/s without, 1053 / 1059 tok/s with (+11%), decode unchanged.
-    static const bool equal_chunks = [] { const char* e = std::getenv("STRATA_PREFILL_EQUAL"); return e == nullptr || e[0] != '0'; }();
+    // Default ON only without the periodic prompt checkpoints: with them (--serve --prompt-cache-every, default 16384) the
+    // first full chunk ends AT the checkpoint, and equal chunks (2 x ~9k for an 18k prompt) move it away, so a second
+    // request that shares the first 16384 tokens but ends differently (subagents, the same context with another task)
+    // finds no checkpoint: 16384 cached tokens and 5.5 s vs 0 and 17 s, for 1.5 s (8-10 %) saved on a cold prompt.
+    // STRATA_PREFILL_EQUAL=1 forces it on, 0 off.
+    static const bool equal_chunks = [&] {
+        const char* e = std::getenv("STRATA_PREFILL_EQUAL");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        return !(o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
+    }();
     auto equal_chunk = [&](int64_t tokens, int64_t max_chunk) -> int64_t {
         const int64_t plain = request_chunk(tokens, max_chunk);
         if (!equal_chunks || tokens <= 0 || max_chunk <= 0) return plain;
