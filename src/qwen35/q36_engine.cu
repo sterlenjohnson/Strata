@@ -63,6 +63,11 @@
 #include <unistd.h>
 #endif
 
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/core/dflash2.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#endif
+
 namespace {
 
 namespace K = strata::kernels;
@@ -200,6 +205,13 @@ __global__ void k_gdn_ab(const float* Wa, const float* Wb, const float* x, const
     if (isb) beta[(size_t) blockIdx.y * HV + r] = sigm(acc);
     else alpha[(size_t) blockIdx.y * HV + r] = softplus(acc + dt[r]) * ssm_a[r];
 }
+/// DFlash2: row r of x ([T][N], the residual stream) into row r of dst ([T][stride]) at dst's tap column offset.
+__global__ void k_tap(const float* x, float* dst, int N, int stride) {
+    const float* xr = x + (size_t) blockIdx.x * N;
+    float* dr = dst + (size_t) blockIdx.x * stride;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) dr[i] = xr[i];
+}
+
 __global__ void k_add(float* x, const float* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];
@@ -1306,6 +1318,7 @@ struct Engine {
     __half* x16 = nullptr;
     bool use_graph = true;
     int mtp_d = 0;   // MTP drafts per speculative step (0: none; greedy requests only)
+    bool df2_on = false;   // the drafts come from the DFlash2 drafter (mtp_d is then its depth)
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
@@ -1408,6 +1421,20 @@ struct Engine {
     }
     int stream_pos = 0;
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
+    // --pcie-frac F: of a hybrid batch's experts without a slot, the fraction F (of the distinct experts, at most pcie_slots)
+    // is copied over PCIe from the pinned arena into a staging area and run on the GPU while the CPU pool runs the rest
+    // (the pool's i-quant rows run at ~2 GB/s a thread, the link at ~13 GB/s: both sources at once)
+    double pcie_frac = 0.0;
+    int pcie_slots = 0;
+    size_t pstride = 0;
+    uint8_t* pstage = nullptr;
+    unsigned long long *pg_ptr = nullptr, *hpg_ptr = nullptr;
+    int32_t *pg_start = nullptr, *pg_n = nullptr, *pe_dst = nullptr, *pe_tok = nullptr;
+    int32_t *hpg_start = nullptr, *hpg_n = nullptr, *hpe_dst = nullptr, *hpe_tok = nullptr;
+    cudaStream_t pst = nullptr;
+    cudaEvent_t ev_pcopy = nullptr, ev_pfree = nullptr;
+    long long hy_pcie = 0;
+    double hy_pcie_ms = 0, hy_pool_ms = 0;   // host time enqueueing the PCIe part / inside the pool
     double hy_cpu_ms = 0;
     // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
     // drafts never move the slots; the slots follow the counts at every kRebalanceEvery-th position exactly (a
@@ -1677,6 +1704,9 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         pos = 0;
         sess[(size_t) cur].pos = 0;
+#if defined(STRATA_HAVE_DFLASH2)
+        if (df2_on) { df2.reset(); df2_pend_n = 0; }
+#endif
         set_delta(0);
     }
 
@@ -2275,6 +2305,11 @@ struct Engine {
             const bool last = l + 1 == m->layers.size();
             layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, last ? m->out_norm : m->layers[l + 1].attn_norm,
                   last ? hmain : h);
+#if defined(STRATA_HAVE_DFLASH2)
+            if (df2_on)
+                for (int k = 0; k < df2_ntap; ++k)
+                    if (df2_layers[(size_t) k] == (int) l) k_tap<<<T, kThreads, 0, st>>>(x, tapbuf + (size_t) k * N, N, df2_ntap * N);
+#endif
         }
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
@@ -2439,13 +2474,64 @@ struct Engine {
             if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
             row_ids[li].assign(h_ids, h_ids + n_ent);
         }
+        // --pcie-frac: the distinct slot-less experts of this batch, the first round(F x n) of them (most entries first) over PCIe
+        std::vector<int> pex;                       // experts sent over PCIe, in staging order
+        std::map<int, int> pslot;                   // expert -> staging slot
+        if (pcie_slots > 0 && pcie_frac > 0.0) {
+            std::map<int, int> cnt;
+            for (int e = 0; e < n_ent; ++e)
+                if (H.slot_of[(size_t) h_ids[e]] < 0) ++cnt[h_ids[e]];
+            std::vector<std::pair<int, int>> v(cnt.begin(), cnt.end());
+            std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            const int k = std::min<int>(pcie_slots, (int) std::lround(pcie_frac * (double) v.size()));
+            for (int i = 0; i < k; ++i) {
+                pslot[v[(size_t) i].first] = i;
+                pex.push_back(v[(size_t) i].first);
+            }
+        }
+        const auto tp = Clock::now();
+        if (!pex.empty()) {   // copies on the side stream (after the last reader of the staging area), then the GPU's product
+            CK(cudaStreamWaitEvent(pst, ev_pfree, 0));
+            for (size_t i = 0; i < pex.size(); ++i)
+                CK(cudaMemcpyAsync(pstage + i * pstride, L.hblobs + (size_t) pex[i] * L.stride, L.L.bytes, cudaMemcpyHostToDevice, pst));
+            CK(cudaEventRecord(ev_pcopy, pst));
+            // the groups: one per staged expert (ascending staging slot), its entries in entry order
+            std::vector<std::vector<int>> ents(pex.size());
+            for (int e = 0; e < n_ent; ++e) {
+                auto it = pslot.find(h_ids[e]);
+                if (it != pslot.end() && H.slot_of[(size_t) h_ids[e]] < 0) ents[(size_t) it->second].push_back(e);
+            }
+            int pos = 0;
+            for (size_t g2 = 0; g2 < pex.size(); ++g2) {
+                hpg_ptr[g2] = (unsigned long long) (pstage + g2 * pstride);
+                hpg_start[g2] = pos;
+                for (int e : ents[g2]) {
+                    hpe_dst[pos] = e;
+                    hpe_tok[pos] = e / Kp;
+                    ++pos;
+                }
+            }
+            hpg_start[pex.size()] = pos;
+            hpg_n[0] = (int) pex.size();
+            CK(cudaMemcpyAsync(pg_ptr, hpg_ptr, (pex.size() + 1) * 8, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pg_start, hpg_start, (pex.size() + 1) * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pg_n, hpg_n, 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pe_dst, hpe_dst, (size_t) pos * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pe_tok, hpe_tok, (size_t) pos * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaStreamWaitEvent(st, ev_pcopy, 0));
+            K::native_expert_grouped(L.L, pg_ptr, pg_start, pg_n, pe_dst, pe_tok, (int64_t) pex.size(), (int64_t) pos, xq, escr,
+                                     eparts, st, (int64_t) pex.size());
+            CK(cudaEventRecord(ev_pfree, st));
+            hy_pcie += pos;
+        }
+        hy_pcie_ms += ms_since(tp);
         for (int e = 0; e < n_ent; ++e) {
             const int x = h_ids[e];
             if (!defer) {
                 H.score[(size_t) x] += 1.0;
                 H.total[(size_t) x] += 1.0;
             }
-            h_miss[e] = H.slot_of[(size_t) x] < 0;
+            h_miss[e] = H.slot_of[(size_t) x] < 0 && !pslot.count(x);   // a staged expert's rows come from the GPU too
             if (!h_miss[e]) continue;
             ++n_miss;
             const int t = e / Kp;
@@ -2467,8 +2553,15 @@ struct Engine {
         }
         hy_cpu += n_miss;
         hy_gpu += n_ent - n_miss;
-        if (n_miss == 0) return;
+        if (n_miss == 0) {
+            if (!pex.empty()) {   // nothing for the pool: the merge's flags still have to say so
+                CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+            }
+            return;
+        }
+        const auto tq = Clock::now();
         pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
+        hy_pool_ms += ms_since(tq);
         hy_cpu_ms += ms_since(t0);
         CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
@@ -2633,6 +2726,9 @@ struct Engine {
             CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             chunk_pictures(pos, 1);
+#if defined(STRATA_HAVE_DFLASH2)
+            df2_flush();
+#endif
             rows_deferred = true;
             // a prompt cell of a picture request (its rotary position is in the table, its row a picture's) runs eagerly
             if (mtab_now || map_on) forward(1, pos, 1, false, false);
@@ -2641,6 +2737,9 @@ struct Engine {
             map_on = false;
             rows_deferred = false;
             CK(cudaMemcpyAsync(hlast, hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+#if defined(STRATA_HAVE_DFLASH2)
+            if (df2_on) { df2_pend_n = 1; df2_pend_pos = pos; }
+#endif
             pos += 1;
             after_rows(1);
             on_chunk(1);
@@ -2653,8 +2752,18 @@ struct Engine {
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             chunk_pictures(pos, T);
+#if defined(STRATA_HAVE_DFLASH2)
+            df2_flush();
+#endif
             forward(T, pos, i + T == n ? 1 : 0, false, false);
-            if (m->has_mtp && mtp_d > 0) {
+#if defined(STRATA_HAVE_DFLASH2)
+            if (df2_on) { df2_pend_n = T; df2_pend_pos = pos; }
+#endif
+            if (m->has_mtp && mtp_d > 0
+#if defined(STRATA_HAVE_DFLASH2)
+                && !df2_on
+#endif
+            ) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
                 CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
                 if (T > 1)
@@ -2876,6 +2985,126 @@ struct Engine {
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
+#if defined(STRATA_HAVE_DFLASH2)
+    // ---- DFlash2: the block drafter of incoai/Qwen3.6-35B-A3B-DFlash2.  It reads the target's residual stream after 8 layers
+    // (its pack names them), drafts up to 7 tokens in one pass, and the main model verifies them as a window, as with the MTP.
+    strata::core::Dflash2Drafter df2;
+    std::vector<int> df2_layers;     // the layer after which each tap is read
+    int df2_ntap = 0;
+    float* tapbuf = nullptr;         // [rows][df2_ntap * N]: the taps of the rows the last forward ran (the drafter's graphs are captured on this pointer)
+    int df2_pend_n = 0;              // committed rows whose taps wait in tapbuf (positions df2_pend_pos ...) for the drafter
+    int64_t df2_pend_pos = 0;
+
+    /// Loads the pack and binds the drafter to this model's embedding and output matrix (no copy: the drafter reads the engine's own head).
+    /// Called after init() and before place_experts(), so the experts are sized from what is left.
+    bool df2_init(const std::string& pack, std::string& err) {
+        const int N = (int) m->g.n_embd;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (!df2.load(pack, dev, err)) return false;
+        if (df2.n_embd() != N) {
+            err = "dflash2: the drafter's hidden size " + std::to_string(df2.n_embd()) + " is not this model's " + std::to_string(N);
+            return false;
+        }
+        if (m->head.d == nullptr || !K::native_mmvq_supported(m->head.type) || m->head.n_in != N) {
+            err = "dflash2: this model's output matrix (ggml type " + std::to_string(m->head.type) + ") is not one the drafter's head kernel reads";
+            return false;
+        }
+        auto embed = [this, N](const int32_t* t, int n, float* out, cudaStream_t s) {
+            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, t, n, N, out, s);
+        };
+        if (!df2.bind_raw(embed, m->head.d, m->head.type, m->head.n_out, {}, err)) return false;
+        df2_layers = df2.tap_layers();
+        df2_ntap = (int) df2_layers.size();
+        // STRATA_Q36_DF2_TAP_SHIFT: the tap is read after layer (id + shift); 0 = after the layer the pack names
+        const int shift = std::getenv("STRATA_Q36_DF2_TAP_SHIFT") ? std::atoi(std::getenv("STRATA_Q36_DF2_TAP_SHIFT")) : 0;
+        for (int& l : df2_layers) {
+            l += shift;
+            if (l < 0 || l >= (int) m->layers.size()) { err = "dflash2: a tap layer is outside the model"; return false; }
+        }
+        tapbuf = dalloc((size_t) tmax * (size_t) df2_ntap * (size_t) N);
+        df2_on = true;
+        return true;
+    }
+
+    /// The rows waiting in tapbuf go to the drafter's context (before a forward overwrites them).
+    void df2_flush() {
+        if (!df2_on || df2_pend_n <= 0) return;
+        CK(cudaStreamSynchronize(st));
+        std::string err;
+        if (!df2.context(tapbuf, df2_pend_n, df2_pend_pos, err)) std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+        df2_pend_n = 0;
+    }
+
+    /// The drafts for the token `anchor` that follows the waiting rows (1 .. 8 of them go with the draft; more, and the leading ones are context first).
+    bool df2_draft(int32_t anchor, int32_t* dd, float* pp) {
+        if (df2_pend_n <= 0) return false;
+        const int N = (int) m->g.n_embd;
+        const size_t row = (size_t) df2_ntap * (size_t) N;
+        CK(cudaStreamSynchronize(st));
+        std::string err;
+        int n = df2_pend_n;
+        int64_t p = df2_pend_pos;
+        if (n > strata::core::Dflash2Drafter::kRows) {
+            if (!df2.context(tapbuf, n - 1, p, err)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); df2_pend_n = 0; return false; }
+            CK(cudaMemcpy(tapbuf, tapbuf + (size_t) (n - 1) * row, row * 4, cudaMemcpyDeviceToDevice));
+            p += n - 1;
+            n = 1;
+        }
+        df2_pend_n = 0;
+        if (!df2.draft(tapbuf, n, p, anchor, dd, pp, err)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return false; }
+        return true;
+    }
+
+    /// spec_step with the DFlash2 drafts.  The window and the commit are the MTP step's; the rows it keeps leave their taps in tapbuf for the next draft.
+    int spec_step_df2(int x_tok, int D, std::vector<int32_t>& drafts, int32_t* picks, const std::atomic<bool>* cancel) {
+        const int N = (int) m->g.n_embd;
+        D = std::min<int>(D, strata::core::Dflash2Drafter::kDrafts);
+        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
+        drafts.assign((size_t) std::max(D, 0), 0);
+        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+        float pp[strata::core::Dflash2Drafter::kDrafts];
+        if (D > 0 && df2_draft(x_tok, dd, pp)) {
+            for (int d = 0; d < D; ++d) drafts[(size_t) d] = dd[d];
+        } else {
+            D = 0;
+            drafts.clear();
+            df2_flush();
+        }
+        const int T = D + 1;
+        CK(cudaStreamSynchronize(st));
+        hpin[16] = x_tok;
+        for (int d = 0; d < D; ++d) hpin[17 + d] = drafts[(size_t) d];
+        hpin[1] = (int32_t) pos;
+        CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+        rows_deferred = true;
+        graph_run(gs().gv[T], [&] { forward(T, pos, T, use_graph, true); });
+        rows_deferred = false;
+        CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        int a = 0;
+        while (a < D && hpin[2 + a] == drafts[(size_t) a]) ++a;
+        if (cancel != nullptr && cancel->load()) a = 0;
+        for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
+        static const bool trace = std::getenv("STRATA_Q36_DF2_TRACE") != nullptr;
+        if (trace) {   // diagnostics: what the drafter proposed against what the main model picked, window by window
+            std::fprintf(stderr, "df2 pos %lld x %d  drafts:", (long long) pos, x_tok);
+            for (int d = 0; d < D; ++d) std::fprintf(stderr, " %d", drafts[(size_t) d]);
+            std::fprintf(stderr, "  picks:");
+            for (int i = 0; i < T; ++i) std::fprintf(stderr, " %d", hpin[2 + i]);
+            std::fprintf(stderr, "  a=%d\n", a);
+        }
+        commit(a + 1);
+        CK(cudaMemcpyAsync(hlast, hmain + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        df2_pend_n = a + 1;     // the window's first a + 1 rows are kept: their taps are rows 0 .. a of tapbuf
+        df2_pend_pos = pos;
+        pos += a + 1;
+        after_rows(a + 1);
+        return a;
+    }
+#endif
+
     /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
     /// 0 .. fix.size() - 1 of that window).  Drafts d1 .. dD, then the window [x, d1 .. dD] through the main model;
@@ -2885,6 +3114,9 @@ struct Engine {
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
                   const std::atomic<bool>* cancel = nullptr) {
+#if defined(STRATA_HAVE_DFLASH2)
+        if (df2_on) return spec_step_df2(x_tok, D, drafts, picks, cancel);
+#endif
         const int N = (int) m->g.n_embd;
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
@@ -3002,6 +3234,8 @@ bool load_profile(const std::string& path, size_t states, int64_t ne, std::strin
     uint32_t ver = 0, ns = 0, nx = 0;
     bool ok = std::fread(mg, 1, 4, f) == 4 && std::memcmp(mg, "Q36P", 4) == 0 && std::fread(&ver, 4, 1, f) == 1 && ver == 1 &&
               std::fread(&ns, 4, 1, f) == 1 && std::fread(&nx, 4, 1, f) == 1;
+    // a profile saved without the MTP block (--no-mtp-block) fits a run with it: the block's slots start unprofiled
+    if (ok && ns + 1 == states && nx == (uint32_t) ne) states = ns;
     if (ok && (ns != states || nx != (uint32_t) ne)) {
         err = "--expert-profile " + path + ": made for " + std::to_string(ns) + " layers x " + std::to_string(nx) +
               " experts, this model has " + std::to_string(states) + " x " + std::to_string(ne);
@@ -3136,6 +3370,33 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                      "on its slots + the CPU pool\n", (double) (m.mtp.stride * (size_t) ne) / (1 << 30), (double) max_layer / (1 << 30));
     size_t slot_bytes = budget2 > staging ? budget2 - staging : 0;
     if (slot_bytes + staging + ((size_t) 256 << 20) > fr) slot_bytes = fr > staging + ((size_t) 512 << 20) ? fr - staging - ((size_t) 512 << 20) : 0;
+    // --pcie-frac: the PCIe staging area (pcie_slots experts of the largest stride) comes out of the slots' room
+    if (E.pcie_frac > 0.0 && E.pcie_slots > 0) {
+        size_t ms = 0;
+        for (Layer* L : all) ms = std::max(ms, L->stride);
+        E.pstride = (ms + 255) / 256 * 256;
+        const size_t pb = E.pstride * (size_t) E.pcie_slots + kMmqTail;
+        slot_bytes = slot_bytes > pb ? slot_bytes - pb : 0;
+        CK(cudaMalloc(&E.pstage, pb));
+        CK(cudaMemset(E.pstage, 0, pb));
+        const size_t ne_max = (size_t) E.tmax * (size_t) m.top_k;
+        CK(cudaMalloc(&E.pg_ptr, (size_t) (E.pcie_slots + 1) * 8));
+        CK(cudaMalloc(&E.pg_start, (size_t) (E.pcie_slots + 1) * 4));
+        CK(cudaMalloc(&E.pg_n, 4));
+        CK(cudaMalloc(&E.pe_dst, ne_max * 4));
+        CK(cudaMalloc(&E.pe_tok, ne_max * 4));
+        CK(cudaHostAlloc((void**) &E.hpg_ptr, (size_t) (E.pcie_slots + 1) * 8, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.hpg_start, (size_t) (E.pcie_slots + 1) * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.hpg_n, 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.hpe_dst, ne_max * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.hpe_tok, ne_max * 4, cudaHostAllocDefault));
+        CK(cudaStreamCreateWithFlags(&E.pst, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&E.ev_pcopy, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&E.ev_pfree, cudaEventDisableTiming));
+        CK(cudaEventRecord(E.ev_pfree, E.st));
+        std::fprintf(stderr, "strata-q36: PCIe-assisted experts: %.0f%% of a batch's slot-less experts (at most %d) over PCIe, "
+                     "%.0f MiB staging\n", E.pcie_frac * 100.0, E.pcie_slots, (double) pb / (1 << 20));
+    }
     // --expert-slots: that many per layer (tests: the same split with and without the MTP block)
     int S = slots > 0 ? (int) std::min<int64_t>(ne, slots) : (int) std::min<size_t>((size_t) ne, slot_bytes / per_slot);
     if (mtp_only) {   // the main layers all, the MTP block what is left
@@ -4027,9 +4288,14 @@ int strata::qwen35::run(int argc, char** argv) {
     std::string model, tokens, force, dump_full, emb_file;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
+    bool draft_df2 = false;      // --draft dflash2 --draft-model PACK
+    std::string draft_pack;
+    int df2_depth = 5;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1, kv_mode = kKvF32;
     std::string profile_load, profile_save, tokens_file;
+    double pcie_frac = 0.0;
+    int pcie_slots = 16;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -4067,6 +4333,8 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is strata-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
         else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
+        else if (a == "--pcie-frac") pcie_frac = std::atof(next().c_str());   // slot-less experts over PCIe to the GPU
+        else if (a == "--pcie-slots") pcie_slots = std::atoi(next().c_str());   // ... at most this many per batch (16)
         else if (a == "--expert-profile") profile_load = next();        // the hybrid slots start from a saved profile
         else if (a == "--expert-profile-save") profile_save = next();   // the routing counts of this run, written at the end
         else if (a == "--tokens-file") tokens_file = next();            // one prompt (ids) per line, each from a fresh state
@@ -4092,6 +4360,25 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+        else if (a == "--draft") {
+            const std::string v = next();
+            if (v == "dflash2") {
+#if defined(STRATA_HAVE_DFLASH2)
+                draft_df2 = true;
+#if !defined(_WIN32)
+                setenv("STRATA_Q36_NO_MTP_BLOCK", "1", 1);   // drafts come from the DFlash2 pack: the file's MTP block would only take room
+#else
+                _putenv_s("STRATA_Q36_NO_MTP_BLOCK", "1");
+#endif
+#else
+                std::fprintf(stderr, "strata-q36: --draft dflash2 needs a build with the DFlash2 drafter\n");
+                return 2;
+#endif
+            }
+        }
+        else if (a == "--draft-model") draft_pack = next();   // the DFlash2 pack (tools/dflash2_pack.py)
+        else if (a == "--spec") df2_depth = std::max(1, std::atoi(next().c_str()));   // the DFlash2 window: drafts per step (up to 7)
+        else if (a == "--draft-fallback" || a == "--draft-conf" || a == "--draft-cap" || a == "--mtp-draft-vocab") (void) next();
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
@@ -4122,7 +4409,7 @@ int strata::qwen35::run(int argc, char** argv) {
     Model m;
     std::string err;
     try {
-        if (!load(model, m, err, mtp_d > 0)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
+        if (!load(model, m, err, mtp_d > 0 || !draft_df2)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
@@ -4135,6 +4422,8 @@ int strata::qwen35::run(int argc, char** argv) {
     Engine E;
     E.use_graph = graph;
     E.kv_mode = kv_mode;
+    E.pcie_frac = std::max(0.0, std::min(1.0, pcie_frac));
+    E.pcie_slots = std::max(0, std::min(256, pcie_slots));
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -4180,6 +4469,15 @@ int strata::qwen35::run(int argc, char** argv) {
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
     E.init(m, ctx, chunk, batch, vision);
+#if defined(STRATA_HAVE_DFLASH2)
+    if (draft_df2) {
+        if (draft_pack.empty()) { std::fprintf(stderr, "strata-q36: --draft dflash2 needs --draft-model PACK\n"); return 2; }
+        if (batch > 1) { std::fprintf(stderr, "strata-q36: --draft dflash2 drafts for one request at a time (--batch 1)\n"); return 2; }
+        if (!E.df2_init(draft_pack, err)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "strata-q36: DFlash2 drafter on (%s), %d taps, windows of up to %d drafts\n", draft_pack.c_str(), E.df2_ntap,
+                     std::min(df2_depth, (int) strata::core::Dflash2Drafter::kDrafts));
+    }
+#endif
     if (!profile_load.empty()) {
         if (!load_profile(profile_load, m.layers.size() + (m.has_mtp ? 1 : 0), m.g.n_expert, err)) {
             std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
@@ -4205,13 +4503,14 @@ int strata::qwen35::run(int argc, char** argv) {
                     std::fprintf(stderr, "strata-q36 VERIFY   %s: %lld mismatches\n", kv.first.c_str(), kv.second);
             if (!E.m->hybrid) return;
             const long long n = E.hy_cpu + E.hy_gpu;
-            std::fprintf(stderr, "strata-q36: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
-                         "CPU pool in %.0f ms, %lld slot replacements\n", E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0,
-                         E.hy_cpu, E.hy_cpu_ms, E.hy_swaps);
+            std::fprintf(stderr, "strata-q36: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%; %lld of them "
+                         "staged over PCIe), %lld on the CPU pool in %.0f ms (pool %.0f ms, PCIe enqueue %.0f ms), %lld slot replacements\n",
+                         E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0, E.hy_pcie, E.hy_cpu, E.hy_cpu_ms, E.hy_pool_ms, E.hy_pcie_ms,
+                         E.hy_swaps);
         }
     } report{E, profile_save};
     E.reset();
-    E.mtp_d = m.has_mtp ? mtp_d : 0;
+    E.mtp_d = E.df2_on ? std::min(df2_depth, 7) : (m.has_mtp ? mtp_d : 0);
     if (draft_vocab < 0 && std::getenv("STRATA_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("STRATA_Q36_DRAFT_VOCAB"));
     E.draft_n = std::max(0, draft_vocab);
     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
@@ -4323,9 +4622,9 @@ int strata::qwen35::run(int argc, char** argv) {
         std::printf("gen:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
-        std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
+        std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), %s %d drafts: "
                      "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), ms_since(t1),
-                     gen.size() / (ms_since(t1) / 1000.0), E.mtp_d, accepted, offered,
+                     gen.size() / (ms_since(t1) / 1000.0), E.df2_on ? "DFlash2" : "MTP", E.mtp_d, accepted, offered,
                      offered ? 100.0 * accepted / offered : 0.0);
         return 0;
     }
