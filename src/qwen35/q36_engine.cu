@@ -36,6 +36,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <sys/mman.h>
 #include <algorithm>
 #include <cctype>
 #include <atomic>
@@ -698,6 +699,11 @@ __global__ void k_put_rows(float* x, const float* img, const int32_t* map, int n
 /// The prompt's routed entries sorted by expert for MMQ: bounds[x] .. bounds[x + 1] are expert x's rows; sorted row r
 /// holds entry dst[r] (= t * K + k, the row of the per-slot outputs) of token src[r].  The order inside an expert is the
 /// atomics' (no output depends on it: every row's products are its own).  cnt / cur: n_expert ints of scratch.
+/// x[i] += d[i] (one row): the deferred experts' output, added after the next layer's attention
+__global__ void k_add_vec(float* x, const float* d, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] += d[i];
+}
 /// STRATA_Q36_PREFETCH: the next layer's router input guessed from this layer's normed hidden: undo this layer's post-attention
 /// norm weight, apply the next one's (the residual stream changes little between two layers)
 __global__ void k_pred_vec(const float* h, const float* wa, const float* wb, float* v, int N) {
@@ -1565,6 +1571,29 @@ struct Engine {
 #endif
     float *h_h = nullptr, *cpu_out = nullptr, *ecpu = nullptr;
     int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr, *h_cnt = nullptr;
+    // STRATA_Q36_SKIP_THR=w: an entry whose expert has no VRAM slot and whose routing weight is below w is not computed at all (its
+    // row stays zero); quality is checked with STRATA_Q36_NLL
+    float skip_thr = std::getenv("STRATA_Q36_SKIP_THR") ? (float) std::atof(std::getenv("STRATA_Q36_SKIP_THR")) : 0.f;
+    float* h_w = nullptr;
+    float* h_w2 = nullptr;   // the renormalized weights (STRATA_Q36_SKIP_RENORM=1)
+    bool skip_renorm = std::getenv("STRATA_Q36_SKIP_RENORM") != nullptr;
+    // STRATA_Q36_SKIP_MASS=d: per token, the slotless entries with the smallest weights are skipped while their summed weight stays <= d
+    float skip_mass = std::getenv("STRATA_Q36_SKIP_MASS") ? (float) std::atof(std::getenv("STRATA_Q36_SKIP_MASS")) : 0.f;
+    std::vector<char> skf;   // per entry: skipped this layer
+    long long skip_n = 0, skip_tot = 0;
+    // STRATA_Q36_DEFER=w (one-token decode only, not the last layer): the CPU-side experts whose routing weight is below w (1 or more =
+    // all of them) are not waited for.  The host enqueues the next layer's attention first, then runs the pool for them, and their
+    // weighted sum is added to the residual after that attention (before the next layer's MoE).  The next layer's attention therefore
+    // sees a residual without them: an approximation, checked with STRATA_Q36_NLL
+    float def_thr = std::getenv("STRATA_Q36_DEFER") ? (float) std::atof(std::getenv("STRATA_Q36_DEFER")) : 0.f;
+    bool def_pending = false;
+    std::vector<strata::kernels::cpu::ExpertJobMulti> djobs;
+    std::vector<int> def_ent;
+    float *cpu_out_d = nullptr, *h_dcpu = nullptr, *d_dcpu = nullptr;
+#if defined(STRATA_Q36_CPU_POOL)
+    strata::kernels::cpu::NativeFmt def_fmt;
+#endif
+    long long def_n = 0, def_layers = 0;
     uint8_t* acts = nullptr;   // per token: its quantized activation (kNativeActBytes)
     cudaEvent_t ev_route = nullptr;
     // STRATA_Q36_STAGE_BUFS=1: one prompt-streaming buffer instead of two (frees one layer's worth of VRAM for expert slots; the
@@ -1616,6 +1645,15 @@ struct Engine {
     long long hy_pcie = 0;
     double hy_pcie_ms = 0, hy_pool_ms = 0;   // host time enqueueing the PCIe part / inside the pool
     double hy_cpu_ms = 0;
+    // STRATA_Q36_PROF=1: per decode layer, the host's enqueue time of the front half, the wait for the GPU to reach the routing,
+    // and the rest of the hybrid MoE (CPU pool / PCIe / merge)
+    bool prof_on = std::getenv("STRATA_Q36_PROF") != nullptr;
+    double prof_enq = 0, prof_wait = 0, prof_hy = 0;
+    cudaEvent_t pe[5] = {};   // GPU-side timestamps of one decode layer: start, after the mixer, after the router, after the routing copies, layer end
+    double pe_attn = 0, pe_post = 0, pe_d2h = 0, pe_tail = 0, pe_gap = 0;
+    long long pe_n = 0;
+    bool pe_have_prev = false;
+    long long prof_n = 0;
     // STRATA_Q36_PREFETCH=1 (needs --pcie-frac): while layer L runs, the experts layer L+1 will probably miss (its router on L's
     // hidden, on the GPU) are copied into the other staging buffer, so L+1's PCIe part finds them there.  _FRAC: how many of the
     // guessed slot-less experts (default 0.6)
@@ -2275,6 +2313,12 @@ struct Engine {
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
     void layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify,
                const float* wn, float* hout) {
+        const auto tl0 = Clock::now();
+        const bool pe_on = prof_on && T == 1 && lhy(li);
+        if (pe_on) {
+            if (!pe[0]) for (int k = 0; k < 5; ++k) CK(cudaEventCreate(&pe[k]));
+            CK(cudaEventRecord(pe[0], st));
+        }
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
@@ -2418,6 +2462,8 @@ struct Engine {
             }
             mm(L.wo, att, y, T);
         }
+        if (pe_on) CK(cudaEventRecord(pe[1], st));
+        if (def_pending) def_resolve();
         add_rms_post(L, T);
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
@@ -2434,6 +2480,7 @@ struct Engine {
             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
         const int64_t n_ent = (int64_t) T * Kp;
         const int32_t* prow = nullptr;
+        if (pe_on && hy_rows) CK(cudaEventRecord(pe[2], st));
         if (hy_rows) {
             moe_hybrid_gpu(L, li, T);
         } else if (T > kGemmT && use_mmq) {
@@ -2492,9 +2539,13 @@ struct Engine {
             mm(L.sh_down, shh, sy, T);
         }
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
+        if (prof_on && T == 1 && hy_rows) prof_enq += ms_since(tl0);   // the host's time to enqueue the layer's front half
+        const auto tl1 = Clock::now();
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
+        if (prof_on && T == 1 && hy_rows) { prof_hy += ms_since(tl1); ++prof_n; }
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
+        if (pe_on) CK(cudaEventRecord(pe[4], st));
     }
 
     /// The main model over T rows (device `tok`, positions p0 .. p0 + T - 1, also at *pos0): hmain gets every row's
@@ -2655,6 +2706,7 @@ struct Engine {
         const int N = (int) g.n_embd, Kp = (int) m->top_k;
         const int64_t n_ent = (int64_t) T * Kp;
         CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
+        if (skip_thr > 0.f || skip_mass > 0.f || def_thr > 0.f) CK(cudaMemcpyAsync(h_w, ewts, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
         if (pf_on && T == 1 && pcie_slots > 0 && pcie_frac > 0.0 && li + 1 < hy.size() && lhy(li + 1)) {
             const Layer& L2 = layer_at((int) li + 1);
@@ -2663,11 +2715,30 @@ struct Engine {
             K::native_router_topk(d_plg, d_pid, d_pw, (int) g.n_expert, Kp, 1, st);
             CK(cudaMemcpyAsync(h_pid, d_pid, (size_t) Kp * 4, cudaMemcpyDeviceToHost, st));
         }
+        if (prof_on && T == 1 && pe[3]) CK(cudaEventRecord(pe[3], st));
         CK(cudaEventRecord(ev_route, st));
         group_entries(L, hy[li].slot_of_d, T);
         if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
         K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                  std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
+    }
+    /// STRATA_Q36_DEFER: the deferred experts of the layer before, now (the next layer's attention is already enqueued): the pool
+    /// runs them, their weighted sum goes to the device and into the residual
+    void def_resolve() {
+#if defined(STRATA_Q36_CPU_POOL)
+        if (!def_pending) return;
+        def_pending = false;
+        const int N = (int) m->g.n_embd;
+        pool->run_split_multi_native(def_fmt, djobs.data(), (int) djobs.size());
+        std::memset(h_dcpu, 0, (size_t) N * 4);
+        for (int e : def_ent) {
+            const float w = h_w[e];
+            const float* row = cpu_out_d + (size_t) e * N;
+            for (int i = 0; i < N; ++i) h_dcpu[i] += w * row[i];
+        }
+        CK(cudaMemcpyAsync(d_dcpu, h_dcpu, (size_t) N * 4, cudaMemcpyHostToDevice, st));
+        k_add_vec<<<grid1(N), kThreads, 0, st>>>(x, d_dcpu, N);
+#endif
     }
     /// The CPU half: the entries without a slot on the pool (ggml-cpu's arithmetic for the layer's formats), their
     /// rows uploaded and merged into the entries' rows.
@@ -2679,7 +2750,17 @@ struct Engine {
         const int n_ent = T * Kp;
         Hy& H = hy[li];
         const Layer& L = layer_at((int) li);
+        const long long skip_before = skip_n;
+        const auto tw0 = Clock::now();
         while (cudaEventQuery(ev_route) == cudaErrorNotReady) {
+        }
+        if (prof_on && T == 1) {
+            prof_wait += ms_since(tw0);
+            float a = 0, b2 = 0, c = 0;
+            if (pe[0] && cudaEventElapsedTime(&a, pe[0], pe[1]) == cudaSuccess && cudaEventElapsedTime(&b2, pe[1], pe[2]) == cudaSuccess &&
+                cudaEventElapsedTime(&c, pe[2], pe[3]) == cudaSuccess) {
+                pe_attn += a; pe_post += b2; pe_d2h += c; ++pe_n;
+            } else (void) cudaGetLastError();
         }
         const auto t0 = Clock::now();
         // the missed entries per expert (up to MAXT tokens per job)
@@ -2688,6 +2769,10 @@ struct Engine {
         int n_miss = 0;
         std::map<int, size_t> open;   // expert -> its job with room
         const bool defer = rows_deferred && li < m->layers.size();
+        const bool xdef = def_thr > 0.f && T == 1 && li + 1 < m->layers.size();
+        std::map<int, size_t> dopen;
+        djobs.clear();
+        def_ent.clear();
         if (defer) {
             if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
             row_ids[li].assign(h_ids, h_ids + n_ent);
@@ -2733,13 +2818,36 @@ struct Engine {
         std::vector<int> pidx;                      // ... and the staging index of each
         std::vector<char> pfresh;                   // ... and whether this layer copies it (else it was copied ahead)
         std::map<int, int> pslot;                   // expert -> its place in pex
+        const bool skip_on = skip_thr > 0.f || skip_mass > 0.f;
+        if (skip_on) {
+            skf.assign((size_t) n_ent, 0);
+            for (int t = 0; t < T; ++t) {
+                int idx[16];
+                int nc = 0;
+                for (int k = 0; k < Kp && nc < 16; ++k) {
+                    const int e = t * Kp + k;
+                    if (H.slot_of[(size_t) h_ids[e]] >= 0) continue;   // resident: free, never skipped
+                    if (skip_thr > 0.f && h_w[e] < skip_thr) skf[(size_t) e] = 1;
+                    else idx[nc++] = e;
+                }
+                if (skip_mass > 0.f) {
+                    std::sort(idx, idx + nc, [&](int a, int b) { return h_w[a] < h_w[b]; });
+                    float cum = 0.f;
+                    for (int i = 0; i < nc; ++i) {
+                        if (cum + h_w[idx[i]] > skip_mass) break;
+                        cum += h_w[idx[i]];
+                        skf[(size_t) idx[i]] = 1;
+                    }
+                }
+            }
+        }
         const int pbi = (int) (li & 1);
         uint8_t* pbuf = (pf_on && pbi) ? pstage2 : pstage;
         cudaEvent_t pfr = (pf_on && pbi) ? ev_pfree2 : ev_pfree;
         if (pcie_slots > 0 && pcie_frac > 0.0) {
             std::map<int, int> cnt;
             for (int e = 0; e < n_ent; ++e)
-                if (H.slot_of[(size_t) h_ids[e]] < 0) ++cnt[h_ids[e]];
+                if (H.slot_of[(size_t) h_ids[e]] < 0 && !(skip_on && skf[(size_t) e])) ++cnt[h_ids[e]];
             std::vector<std::pair<int, int>> v(cnt.begin(), cnt.end());
             std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
             int nfree = 0;   // the staging indexes the copied-ahead experts hold
@@ -2832,12 +2940,31 @@ struct Engine {
             }
             h_miss[e] = H.slot_of[(size_t) x] < 0 && !pslot.count(x);   // a staged expert's rows come from the GPU too
             if (!h_miss[e]) continue;
-            ++n_miss;
+            if (skip_on) {
+                ++skip_tot;
+                if (skf[(size_t) e]) {   // not computed: the row is zero
+                    std::memset(cpu_out + (size_t) e * N, 0, (size_t) N * 4);
+                    ++skip_n;
+                    continue;
+                }
+            }
             const int t = e / Kp;
             if (!quantized[(size_t) t]) {
                 C::native_quant_act(H.fmt, h_h + (size_t) t * N, acts + (size_t) t * C::kNativeActBytes);
                 quantized[(size_t) t] = 1;
             }
+            if (xdef && (def_thr >= 1.f || h_w[e] < def_thr)) {   // run later; this layer's merge gets a zero row
+                std::memset(cpu_out + (size_t) e * N, 0, (size_t) N * 4);
+                C::ExpertJobMulti j;
+                j.blob = L.hblobs + (size_t) x * L.stride;
+                j.nact[0] = acts + (size_t) t * C::kNativeActBytes;
+                j.out[0] = cpu_out_d + (size_t) e * N;
+                j.nt = 1;
+                djobs.push_back(j);
+                def_ent.push_back(e);
+                continue;
+            }
+            ++n_miss;
             auto it = open.find(x);
             if (it == open.end() || jobs[it->second].nt == C::MAXT) {
                 C::ExpertJobMulti j;
@@ -2850,16 +2977,38 @@ struct Engine {
             j.out[j.nt] = cpu_out + (size_t) e * N;
             ++j.nt;
         }
+        if (skip_renorm && skip_thr > 0.f && skip_n != skip_before) {
+            // the kept weights of each token row scaled to sum to what the row summed to before (k_moe_out reads ewts on the device)
+            for (int t = 0; t < T; ++t) {
+                float all = 0.f, kept = 0.f;
+                for (int k = 0; k < Kp; ++k) {
+                    const int e = t * Kp + k;
+                    all += h_w[e];
+                    const bool dropped = H.slot_of[(size_t) h_ids[e]] < 0 && h_w[e] < skip_thr && !pslot.count(h_ids[e]);
+                    h_w2[e] = dropped ? 0.f : h_w[e];
+                    kept += h_w2[e];
+                }
+                const float sc = kept > 0.f ? all / kept : 1.f;
+                for (int k = 0; k < Kp; ++k) h_w2[t * Kp + k] *= sc;
+            }
+            CK(cudaMemcpyAsync(ewts, h_w2, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+        }
         hy_cpu += n_miss;
         hy_gpu += n_ent - n_miss;
-        if (n_miss == 0) {
+        if (!djobs.empty()) {
+            def_pending = true;
+            def_fmt = H.fmt;
+            def_n += (long long) djobs.size();
+            ++def_layers;
+        }
+        if (n_miss == 0 && skip_n == skip_before && djobs.empty()) {
             if (!pex.empty()) {   // nothing for the pool: the merge's flags still have to say so
                 CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
             }
             return;
         }
         const auto tq = Clock::now();
-        pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
+        if (n_miss > 0) pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
         hy_pool_ms += ms_since(tq);
         hy_cpu_ms += ms_since(t0);
         CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
@@ -3738,7 +3887,28 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (Layer* L : all)
         if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) ne + kMmqTail;
     uint8_t* arena = nullptr;
-    bool pinned = cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
+    bool pinned = false;
+    // STRATA_Q36_THP=1: the arena on transparent hugepages (an anonymous mapping, madvise(MADV_HUGEPAGE), then registered as pinned) so
+    // the CPU pool's streaming reads of the 39 GiB take fewer TLB misses than 4 KiB pages
+    if (std::getenv("STRATA_Q36_THP")) {
+        const size_t al = (size_t) 2 << 20;
+        const size_t len = (host + al - 1) / al * al;
+        void* raw = mmap(nullptr, len + al, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw != MAP_FAILED) {
+            uint8_t* a = (uint8_t*) (((uintptr_t) raw + al - 1) / al * al);
+            madvise(a, len, MADV_HUGEPAGE);
+            std::memset(a, 0, len);   // fault the pages in now, as huge pages
+            if (cudaHostRegister(a, len, cudaHostRegisterDefault) == cudaSuccess) {
+                arena = a;
+                pinned = true;
+                std::fprintf(stderr, "strata-q36: expert arena on transparent hugepages (%.2f GiB)\n", (double) host / (1 << 30));
+            } else {
+                (void) cudaGetLastError();
+                munmap(raw, len + al);
+            }
+        }
+    }
+    if (!arena) pinned = cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
     if (!pinned) {
         (void) cudaGetLastError();
         arena = (uint8_t*) std::malloc(host);
@@ -3843,6 +4013,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault));
+    CK(cudaHostAlloc((void**) &E.h_w, T * Kp * 4, cudaHostAllocDefault));
+    CK(cudaHostAlloc((void**) &E.h_w2, T * Kp * 4, cudaHostAllocDefault));
+    if (E.def_thr > 0.f) {
+        CK(cudaHostAlloc((void**) &E.cpu_out_d, T * Kp * N * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.h_dcpu, N * 4, cudaHostAllocDefault));
+        CK(cudaMalloc(&E.d_dcpu, N * 4));
+    }
     CK(cudaHostAlloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
     CK(cudaMalloc(&E.ecpu, T * Kp * N * 4));
     CK(cudaMalloc(&E.d_miss, T * Kp * 4));
@@ -4837,6 +5014,22 @@ int strata::qwen35::run(int argc, char** argv) {
                          "staged over PCIe), %lld on the CPU pool in %.0f ms (pool %.0f ms, PCIe enqueue %.0f ms), %lld slot replacements\n",
                          E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0, E.hy_pcie, E.hy_cpu, E.hy_cpu_ms, E.hy_pool_ms, E.hy_pcie_ms,
                          E.hy_swaps);
+            if (E.prof_on && E.pe_n)
+                std::fprintf(stderr, "strata-q36 PROF GPU timeline per decode layer: layer start -> mixer done %.3f ms, -> router done %.3f ms, -> routing copies queued %.3f ms\n", E.pe_attn / E.pe_n, E.pe_post / E.pe_n, E.pe_d2h / E.pe_n);
+            if (E.prof_on && E.pool) {
+                double wp = 0, dr = 0, rp = 0;
+                E.pool->phase_ms(wp, dr, rp);
+                std::fprintf(stderr, "strata-q36 PROF pool: wait-for-park %.0f ms, drain (the work) %.0f ms, re-park %.0f ms; gate/up %.0f ms, "
+                             "quantize %.0f ms, down %.0f ms; %.2f GB streamed\n", wp, dr, rp, E.pool->ms_multi_gu, E.pool->ms_multi_q,
+                             E.pool->ms_multi_down, (double) E.pool->multi_bytes / 1e9);
+            }
+            if (E.def_thr > 0.f && E.def_layers)
+                std::fprintf(stderr, "strata-q36: expert deferral (weight < %.3f): %lld experts deferred over %lld layer steps\n", E.def_thr, E.def_n, E.def_layers);
+            if ((E.skip_thr > 0.f || E.skip_mass > 0.f) && E.skip_tot)
+                std::fprintf(stderr, "strata-q36: expert skipping (weight < %.3f, mass cap %.3f): %lld of %lld CPU-side entries skipped (%.1f%%)\n", E.skip_thr, E.skip_mass, E.skip_n, E.skip_tot, 100.0 * E.skip_n / E.skip_tot);
+            if (E.prof_on && E.prof_n)
+                std::fprintf(stderr, "strata-q36 PROF: %lld decode layers: front-half enqueue %.3f ms, GPU wait for the routing %.3f ms, hybrid MoE incl. wait %.3f ms (per layer)\n",
+                             E.prof_n, E.prof_enq / E.prof_n, E.prof_wait / E.prof_n, E.prof_hy / E.prof_n);
             if (E.pf_on && E.pf_issued)
                 std::fprintf(stderr, "strata-q36: PCIe prefetch: %lld experts copied ahead, %lld of them used (%.1f%%) over %lld layer steps\n",
                              E.pf_issued, E.pf_used, 100.0 * E.pf_used / E.pf_issued, E.pf_layers);

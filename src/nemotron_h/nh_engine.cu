@@ -1281,6 +1281,15 @@ struct Engine {
     float *h_hl = nullptr, *cpu_out = nullptr, *ecpu = nullptr;
     int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr, *h_cnt = nullptr;
     cudaEvent_t ev_route = nullptr;
+    // STRATA_NH_SKIP_THR=w / STRATA_NH_SKIP_REL=r: a CPU-side entry (no VRAM slot, not prefetched, not in the PCIe share) whose
+    // routing weight is < w, or < r * its token row's largest weight, is not computed (its row stays zero); with
+    // STRATA_NH_SKIP_RENORM=1 the kept weights of the row are scaled back to the row's old sum.  The weights are sigmoid
+    // probabilities normalized to sum 1 (g.w_norm) times g.w_scale.  Rows paths only (decode, MTP/DFlash verify).
+    float skip_thr = std::getenv("STRATA_NH_SKIP_THR") ? (float) std::atof(std::getenv("STRATA_NH_SKIP_THR")) : 0.f;
+    float skip_rel = std::getenv("STRATA_NH_SKIP_REL") ? (float) std::atof(std::getenv("STRATA_NH_SKIP_REL")) : 0.f;
+    bool skip_renorm = std::getenv("STRATA_NH_SKIP_RENORM") != nullptr && std::string(std::getenv("STRATA_NH_SKIP_RENORM")) != "0";
+    float *h_w = nullptr, *h_w2 = nullptr;   // the routing weights on the host (pinned), the renormalized ones
+    long long skip_n = 0, skip_tot = 0;
     ExpertStream xs;
     long xs_pos = 0;
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0, hy_streamed = 0;
@@ -1921,6 +1930,8 @@ struct Engine {
             Hy& Hh = hy[(size_t) mi];
             quant(hl, LAT, T, xq_l);
             CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
+            const bool skipping = skip_thr > 0.f || skip_rel > 0.f;
+            if (skipping) CK(cudaMemcpyAsync(h_w, ewts, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
             CK(cudaMemcpyAsync(h_hl, hl, (size_t) T * LAT * 4, cudaMemcpyDeviceToHost, st));
             CK(cudaEventRecord(ev_route, st));
             k_group_hy<<<1, kThreads, 0, st>>>(ids, n_ent, Kp, g.E, Hh.slot_of_d, M.slots, M.stride, grp_ptr, grp_start,
@@ -1932,8 +1943,9 @@ struct Engine {
             CK(cudaEventSynchronize(ev_route));
             t_route_wait_ms += ms_since(tw);
             const auto t0 = Clock::now();
-            // every entry: resident (0), prefetched (1), the PCIe share (2) or the CPU's (3)
+            // every entry: resident (0), prefetched (1), the PCIe share (2), the CPU's (3) or skipped (4)
             const int pb = (pf_cap > 0 && pf[mi & 1].mi == mi) ? (mi & 1) : -1;
+            int n_skip = 0;
             std::vector<int> cls((size_t) n_ent, 0), miss_x;
             std::vector<int> pc_slot;   // expert -> its place in pcbuf (lazily sized)
             for (int e = 0; e < n_ent; ++e) {
@@ -1942,9 +1954,37 @@ struct Engine {
                 if (Hh.slot_of[(size_t) xid] >= 0) cls[(size_t) e] = 0;
                 else if (pb >= 0 && pf[pb].slot[(size_t) xid] >= 0) cls[(size_t) e] = 1;
                 else {
+                    if (skipping) {
+                        const float *wr = h_w + (size_t) (e / Kp) * Kp;
+                        float wmax = 0.f;
+                        for (int k = 0; k < Kp; ++k) wmax = std::max(wmax, wr[k]);
+                        if (!warming) ++skip_tot;
+                        if (h_w[e] < skip_thr || h_w[e] < skip_rel * wmax) {   // not computed: the row is zero
+                            cls[(size_t) e] = 4;
+                            if (!warming) ++skip_n;
+                            continue;
+                        }
+                    }
                     cls[(size_t) e] = 3;
                     miss_x.push_back(xid);
                 }
+            }
+            n_skip = 0;
+            for (int e = 0; e < n_ent; ++e) n_skip += cls[(size_t) e] == 4;
+            if (skip_renorm && n_skip > 0) {
+                // each token row's kept weights scaled to sum to what the row summed to (k_combine reads ewts on the device)
+                for (int t = 0; t < T; ++t) {
+                    float all = 0.f, kept = 0.f;
+                    for (int k = 0; k < Kp; ++k) {
+                        const int e = t * Kp + k;
+                        all += h_w[e];
+                        h_w2[e] = cls[(size_t) e] == 4 ? 0.f : h_w[e];
+                        kept += h_w2[e];
+                    }
+                    const float sc = kept > 0.f ? all / kept : 1.f;
+                    for (int k = 0; k < Kp; ++k) h_w2[t * Kp + k] *= sc;
+                }
+                CK(cudaMemcpyAsync(ewts, h_w2, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
             }
             // the PCIe share: that part of the distinct missed experts, the ones with the most rows first (in pick order
             // on ties: the router's ranking), uploaded on the copy stream while the CPU computes the others
@@ -2010,7 +2050,8 @@ struct Engine {
             int n_miss = 0, n_res = 0, n_pf = 0;
             for (int e = 0; e < n_ent; ++e) {
                 const int c = cls[(size_t) e];
-                h_miss[e] = c == 3;
+                h_miss[e] = c >= 3;   // (a skipped entry merges a zero row)
+                if (c == 4) std::memset(cpu_out + (size_t) e * LAT, 0, (size_t) LAT * 4);
                 n_res += c == 0;
                 n_pf += c == 1;
                 if (c != 3) continue;
@@ -2027,10 +2068,10 @@ struct Engine {
                 hy_cpu += n_miss;
                 hy_gpu += n_res;
                 tr_pf_hit += n_pf;
-                tr_pcie += n_ent - n_miss - n_res - n_pf;
+                tr_pcie += n_ent - n_miss - n_res - n_pf - n_skip;
             }
-            if (n_miss > 0) {
-                pool->run(M.fmt, h_hl, T, jobs.data(), (int) jobs.size());
+            if (n_miss > 0 || n_skip > 0) {
+                if (n_miss > 0) pool->run(M.fmt, h_hl, T, jobs.data(), (int) jobs.size());
                 hy_cpu_ms += ms_since(t0);
                 CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * LAT * 4, cudaMemcpyHostToDevice, st));
                 CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
@@ -2348,6 +2389,7 @@ struct Engine {
         warming = false;
         for (Hy& Hh : hy) std::fill(Hh.score.begin(), Hh.score.end(), 0.0);
         hy_cpu = hy_gpu = hy_swaps = hy_streamed = 0;
+        skip_n = skip_tot = 0;
         tr_pcie = tr_pf_sent = tr_pf_hit = 0;
         hy_cpu_ms = t_route_wait_ms = 0;
         reset();
@@ -2597,6 +2639,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
     CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * g.LAT * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault));
+    CK(cudaHostAlloc((void**) &E.h_w, T * Kp * 4, cudaHostAllocDefault));
+    CK(cudaHostAlloc((void**) &E.h_w2, T * Kp * 4, cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &E.h_cnt, (size_t) g.E * 4, cudaHostAllocDefault));
     E.ecpu = dalloc(T * Kp * g.LAT);
     E.d_miss = dalloc_t<int32_t>(T * Kp);
@@ -3085,6 +3129,9 @@ int strata::nemotron_h::run(int argc, char** argv) {
                          "%.1f%%, CPU %.1f%% (%.0f ms; route wait %.0f ms); %lld experts streamed, %lld slot replacements\n", n,
                          pc(E.hy_gpu), pc(E.tr_pf_hit), E.tr_pf_sent, pc(E.tr_pcie), pc(E.hy_cpu), E.hy_cpu_ms,
                          E.t_route_wait_ms, E.hy_streamed, E.hy_swaps);
+            if ((E.skip_thr > 0.f || E.skip_rel > 0.f) && E.skip_tot)
+                std::fprintf(stderr, "strata-nh: expert skipping (weight < %.3f or < %.3f x row max%s): %lld of %lld CPU-side entries skipped (%.1f%%)\n",
+                             E.skip_thr, E.skip_rel, E.skip_renorm ? ", renormalized" : "", E.skip_n, E.skip_tot, 100.0 * E.skip_n / E.skip_tot);
             if (!E.profile_save.empty())
                 std::fprintf(stderr, "strata-nh: expert profile %s %s\n", E.profile_save.c_str(),
                              save_profile(E.profile_save, E.hy, E.m->g.E) ? "saved" : "NOT saved");
@@ -3152,6 +3199,9 @@ int strata::nemotron_h::run(int argc, char** argv) {
     if (!dump_layers.empty()) E.dump_f = std::fopen(dump_layers.c_str(), "wb");
     std::vector<float> lg;
     std::vector<int32_t> gen;
+    const bool nll_on = std::getenv("STRATA_NH_NLL") != nullptr;   // the forced tokens' mean negative log-likelihood
+    double nll_sum = 0;
+    long long nll_n = 0, nll_top1 = 0;
     const auto t0 = Clock::now();
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
     const double pp_ms = ms_since(t0);
@@ -3208,12 +3258,25 @@ int strata::nemotron_h::run(int argc, char** argv) {
             E.host_logits(lg);
             std::fwrite(lg.data(), 4, lg.size(), ff);
         }
+        if (nll_on && i < (int) forced.size()) {   // teacher-forced log-likelihood of the next real token
+            E.host_logits(lg);
+            double mx = -1e30;
+            for (float v : lg) mx = std::max(mx, (double) v);
+            double se = 0;
+            for (float v : lg) se += std::exp((double) v - mx);
+            nll_sum += (std::log(se) + mx) - (double) lg[(size_t) forced[(size_t) i]];
+            ++nll_n;
+            if (a == forced[(size_t) i]) ++nll_top1;
+        }
         if (i + 1 == n_gen) break;
         const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
         E.process(&nx, 1, [](int64_t) {});
     }
     if (ff) std::fclose(ff);
     if (E.dump_f) std::fclose(E.dump_f);
+    if (nll_on && nll_n > 0)
+        std::fprintf(stderr, "strata-nh: NLL %.5f over %lld forced tokens (perplexity %.4f), top-1 agrees on %.1f%%\n", nll_sum / (double) nll_n, nll_n,
+                     std::exp(nll_sum / (double) nll_n), 100.0 * (double) nll_top1 / (double) nll_n);
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
     std::printf("\n");
