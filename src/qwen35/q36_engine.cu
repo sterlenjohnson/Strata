@@ -698,6 +698,12 @@ __global__ void k_put_rows(float* x, const float* img, const int32_t* map, int n
 /// The prompt's routed entries sorted by expert for MMQ: bounds[x] .. bounds[x + 1] are expert x's rows; sorted row r
 /// holds entry dst[r] (= t * K + k, the row of the per-slot outputs) of token src[r].  The order inside an expert is the
 /// atomics' (no output depends on it: every row's products are its own).  cnt / cur: n_expert ints of scratch.
+/// STRATA_Q36_PREFETCH: the next layer's router input guessed from this layer's normed hidden: undo this layer's post-attention
+/// norm weight, apply the next one's (the residual stream changes little between two layers)
+__global__ void k_pred_vec(const float* h, const float* wa, const float* wb, float* v, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) v[i] = (fabsf(wa[i]) > 1e-8f ? h[i] / wa[i] : 0.f) * wb[i];
+}
 __global__ void k_route_count(const int32_t* ids, int n_ent, int32_t* cnt) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e < n_ent) atomicAdd(&cnt[ids[e]], 1);
@@ -1607,6 +1613,35 @@ struct Engine {
     long long hy_pcie = 0;
     double hy_pcie_ms = 0, hy_pool_ms = 0;   // host time enqueueing the PCIe part / inside the pool
     double hy_cpu_ms = 0;
+    // STRATA_Q36_PREFETCH=1 (needs --pcie-frac): while layer L runs, the experts layer L+1 will probably miss (its router on L's
+    // hidden, on the GPU) are copied into the other staging buffer, so L+1's PCIe part finds them there.  _FRAC: how many of the
+    // guessed slot-less experts (default 0.6)
+    bool pf_on = std::getenv("STRATA_Q36_PREFETCH") != nullptr;
+    double pf_frac = std::getenv("STRATA_Q36_PREFETCH_FRAC") ? std::atof(std::getenv("STRATA_Q36_PREFETCH_FRAC")) : 0.6;
+    uint8_t* pstage2 = nullptr;
+    cudaEvent_t ev_pfree2 = nullptr;
+    float *d_pv = nullptr, *d_plg = nullptr, *d_pw = nullptr;
+    int32_t *d_pid = nullptr, *h_pid = nullptr;
+    std::vector<int> pf_exp;   // the experts copied ahead for layer pf_for, by staging index
+    int pf_for = -1;
+    long long pf_issued = 0, pf_used = 0, pf_layers = 0;
+    // STRATA_Q36_PREDICT=1 (accuracy only, nothing is copied): the next layer's routing guessed on the host from this layer's
+    // MoE input (undo this layer's post-attention norm, apply the next one's, then the next router), scored against what it routes
+    bool pr_on = std::getenv("STRATA_Q36_PREDICT") != nullptr;
+    std::vector<std::vector<float>> pr_router, pr_norm;
+    std::vector<int> pr_set;
+    int pr_for = -1;
+    long long pr_tot = 0, pr_hit = 0, pr_sl_tot = 0, pr_sl_hit = 0, pr_pred_n = 0, pr_pred_sl = 0, pr_pred_sl_ok = 0;
+    void pr_load(size_t li) {
+        if (pr_router.size() < m->layers.size()) { pr_router.resize(m->layers.size()); pr_norm.resize(m->layers.size()); }
+        if (!pr_router[li].empty()) return;
+        const Layer& L = layer_at((int) li);
+        const size_t N = (size_t) m->g.n_embd, ne = (size_t) m->g.n_expert;
+        pr_router[li].resize(ne * N);
+        pr_norm[li].resize(N);
+        CK(cudaMemcpy(pr_router[li].data(), L.router, ne * N * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(pr_norm[li].data(), L.post_norm, N * 4, cudaMemcpyDeviceToHost));
+    }
     // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
     // drafts never move the slots; the slots follow the counts at every kRebalanceEvery-th position exactly (a
     // window never steps over one), so plain and speculative decoding see the same slot tables at every position
@@ -2618,6 +2653,13 @@ struct Engine {
         const int64_t n_ent = (int64_t) T * Kp;
         CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
+        if (pf_on && T == 1 && pcie_slots > 0 && pcie_frac > 0.0 && li + 1 < hy.size() && lhy(li + 1)) {
+            const Layer& L2 = layer_at((int) li + 1);
+            k_pred_vec<<<grid1(N), kThreads, 0, st>>>(h, L.post_norm, L2.post_norm, d_pv, N);
+            f32mm(L2.router, d_pv, d_plg, N, (int) g.n_expert, 1);
+            K::native_router_topk(d_plg, d_pid, d_pw, (int) g.n_expert, Kp, 1, st);
+            CK(cudaMemcpyAsync(h_pid, d_pid, (size_t) Kp * 4, cudaMemcpyDeviceToHost, st));
+        }
         CK(cudaEventRecord(ev_route, st));
         group_entries(L, hy[li].slot_of_d, T);
         if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
@@ -2647,26 +2689,88 @@ struct Engine {
             if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
             row_ids[li].assign(h_ids, h_ids + n_ent);
         }
+        if (pr_on && T == 1) {
+            if (pr_for == (int) li) {
+                for (int e = 0; e < n_ent; ++e) {
+                    const bool in = std::find(pr_set.begin(), pr_set.end(), h_ids[e]) != pr_set.end();
+                    const bool sl = H.slot_of[(size_t) h_ids[e]] < 0;
+                    ++pr_tot; pr_hit += in;
+                    if (sl) { ++pr_sl_tot; pr_sl_hit += in; }
+                }
+                for (int x : pr_set) if (H.slot_of[(size_t) x] < 0) {
+                    ++pr_pred_sl;
+                    for (int e = 0; e < n_ent; ++e) if (h_ids[e] == x) { ++pr_pred_sl_ok; break; }
+                }
+            }
+            pr_for = -1;
+            if (li + 1 < hy.size() && lhy(li + 1)) {
+                pr_load(li); pr_load(li + 1);
+                const int ne = (int) m->g.n_expert;
+                std::vector<float> v((size_t) N), lg((size_t) ne);
+                for (int i = 0; i < N; ++i) {
+                    const float w = pr_norm[li][(size_t) i];
+                    v[(size_t) i] = (std::fabs(w) > 1e-8f ? h_h[i] / w : 0.f) * pr_norm[li + 1][(size_t) i];
+                }
+                for (int e = 0; e < ne; ++e) {
+                    const float* r = pr_router[li + 1].data() + (size_t) e * N;
+                    float acc = 0.f;
+                    for (int i = 0; i < N; ++i) acc += r[i] * v[(size_t) i];
+                    lg[(size_t) e] = acc;
+                }
+                std::vector<int> ix((size_t) ne);
+                for (int e = 0; e < ne; ++e) ix[(size_t) e] = e;
+                std::partial_sort(ix.begin(), ix.begin() + Kp, ix.end(), [&](int a, int b) { return lg[(size_t) a] > lg[(size_t) b]; });
+                pr_set.assign(ix.begin(), ix.begin() + Kp);
+                pr_pred_n += Kp;
+                pr_for = (int) li + 1;
+            }
+        }
         // --pcie-frac: the distinct slot-less experts of this batch, the first round(F x n) of them (most entries first) over PCIe
-        std::vector<int> pex;                       // experts sent over PCIe, in staging order
-        std::map<int, int> pslot;                   // expert -> staging slot
+        std::vector<int> pex;                       // experts sent over PCIe (the group order)
+        std::vector<int> pidx;                      // ... and the staging index of each
+        std::vector<char> pfresh;                   // ... and whether this layer copies it (else it was copied ahead)
+        std::map<int, int> pslot;                   // expert -> its place in pex
+        const int pbi = (int) (li & 1);
+        uint8_t* pbuf = (pf_on && pbi) ? pstage2 : pstage;
+        cudaEvent_t pfr = (pf_on && pbi) ? ev_pfree2 : ev_pfree;
         if (pcie_slots > 0 && pcie_frac > 0.0) {
             std::map<int, int> cnt;
             for (int e = 0; e < n_ent; ++e)
                 if (H.slot_of[(size_t) h_ids[e]] < 0) ++cnt[h_ids[e]];
             std::vector<std::pair<int, int>> v(cnt.begin(), cnt.end());
             std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-            const int k = std::min<int>(pcie_slots, (int) std::lround(pcie_frac * (double) v.size()));
-            for (int i = 0; i < k; ++i) {
-                pslot[v[(size_t) i].first] = i;
-                pex.push_back(v[(size_t) i].first);
+            int nfree = 0;   // the staging indexes the copied-ahead experts hold
+            if (pf_on && T == 1 && pf_for == (int) li) {
+                nfree = (int) pf_exp.size();
+                for (int j = 0; j < nfree; ++j)
+                    if (cnt.count(pf_exp[(size_t) j])) {
+                        pslot[pf_exp[(size_t) j]] = (int) pex.size();
+                        pex.push_back(pf_exp[(size_t) j]);
+                        pidx.push_back(j);
+                        pfresh.push_back(0);
+                        ++pf_used;
+                    }
+                ++pf_layers;
+            }
+            const int k = std::max<int>((int) pex.size(), std::min<int>(pcie_slots, (int) std::lround(pcie_frac * (double) v.size())));
+            int nf = nfree;
+            for (size_t i = 0; i < v.size() && (int) pex.size() < k && nf < pcie_slots; ++i) {
+                const int x = v[i].first;
+                if (pslot.count(x)) continue;
+                pslot[x] = (int) pex.size();
+                pex.push_back(x);
+                pidx.push_back(nf++);
+                pfresh.push_back(1);
             }
         }
+        pf_for = -1;
         const auto tp = Clock::now();
         if (!pex.empty()) {   // copies on the side stream (after the last reader of the staging area), then the GPU's product
-            CK(cudaStreamWaitEvent(pst, ev_pfree, 0));
+            CK(cudaStreamWaitEvent(pst, pfr, 0));
             for (size_t i = 0; i < pex.size(); ++i)
-                CK(cudaMemcpyAsync(pstage + i * pstride, L.hblobs + (size_t) pex[i] * L.stride, L.L.bytes, cudaMemcpyHostToDevice, pst));
+                if (pfresh[i])
+                    CK(cudaMemcpyAsync(pbuf + (size_t) pidx[i] * pstride, L.hblobs + (size_t) pex[i] * L.stride, L.L.bytes,
+                                       cudaMemcpyHostToDevice, pst));
             CK(cudaEventRecord(ev_pcopy, pst));
             // the groups: one per staged expert (ascending staging slot), its entries in entry order
             std::vector<std::vector<int>> ents(pex.size());
@@ -2676,7 +2780,7 @@ struct Engine {
             }
             int pos = 0;
             for (size_t g2 = 0; g2 < pex.size(); ++g2) {
-                hpg_ptr[g2] = (unsigned long long) (pstage + g2 * pstride);
+                hpg_ptr[g2] = (unsigned long long) (pbuf + (size_t) pidx[g2] * pstride);
                 hpg_start[g2] = pos;
                 for (int e : ents[g2]) {
                     hpe_dst[pos] = e;
@@ -2694,10 +2798,29 @@ struct Engine {
             CK(cudaStreamWaitEvent(st, ev_pcopy, 0));
             K::native_expert_grouped(L.L, pg_ptr, pg_start, pg_n, pe_dst, pe_tok, (int64_t) pex.size(), (int64_t) pos, xq, escr,
                                      eparts, st, (int64_t) pex.size());
-            CK(cudaEventRecord(ev_pfree, st));
+            CK(cudaEventRecord(pfr, st));
             hy_pcie += pos;
         }
         hy_pcie_ms += ms_since(tp);
+        if (pf_on && T == 1 && pcie_slots > 0 && pcie_frac > 0.0 && li + 1 < hy.size() && lhy(li + 1)) {
+            Hy& H2 = hy[li + 1];
+            const Layer& L2 = layer_at((int) li + 1);
+            std::vector<int> cand;
+            for (int j = 0; j < Kp; ++j)
+                if (H2.slot_of[(size_t) h_pid[j]] < 0) cand.push_back(h_pid[j]);
+            const int n = std::min<int>(pcie_slots, (int) std::lround(pf_frac * (double) cand.size()));
+            if (n > 0) {
+                const int b2 = (int) ((li + 1) & 1);
+                CK(cudaStreamWaitEvent(pst, b2 ? ev_pfree2 : ev_pfree, 0));
+                uint8_t* nb = b2 ? pstage2 : pstage;
+                pf_exp.assign(cand.begin(), cand.begin() + n);
+                for (int j = 0; j < n; ++j)
+                    CK(cudaMemcpyAsync(nb + (size_t) j * pstride, L2.hblobs + (size_t) pf_exp[(size_t) j] * L2.stride, L2.L.bytes,
+                                       cudaMemcpyHostToDevice, pst));
+                pf_for = (int) li + 1;
+                pf_issued += n;
+            }
+        }
         for (int e = 0; e < n_ent; ++e) {
             const int x = h_ids[e];
             if (!defer) {
@@ -3552,6 +3675,17 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         slot_bytes = slot_bytes > pb ? slot_bytes - pb : 0;
         CK(cudaMalloc(&E.pstage, pb));
         CK(cudaMemset(E.pstage, 0, pb));
+        if (E.pf_on) {
+            slot_bytes = slot_bytes > pb ? slot_bytes - pb : 0;
+            CK(cudaMalloc(&E.pstage2, pb));
+            CK(cudaMemset(E.pstage2, 0, pb));
+            const size_t Nn = (size_t) m.g.n_embd;
+            CK(cudaMalloc(&E.d_pv, Nn * 4));
+            CK(cudaMalloc(&E.d_plg, ((size_t) m.g.n_expert + 1) * 4));
+            CK(cudaMalloc(&E.d_pw, 16 * 4));
+            CK(cudaMalloc(&E.d_pid, 16 * 4));
+            CK(cudaHostAlloc((void**) &E.h_pid, 16 * 4, cudaHostAllocDefault));
+        }
         const size_t ne_max = (size_t) E.tmax * (size_t) m.top_k;
         CK(cudaMalloc(&E.pg_ptr, (size_t) (E.pcie_slots + 1) * 8));
         CK(cudaMalloc(&E.pg_start, (size_t) (E.pcie_slots + 1) * 4));
@@ -3567,6 +3701,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         CK(cudaEventCreateWithFlags(&E.ev_pcopy, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&E.ev_pfree, cudaEventDisableTiming));
         CK(cudaEventRecord(E.ev_pfree, E.st));
+        if (E.pf_on) {
+            CK(cudaEventCreateWithFlags(&E.ev_pfree2, cudaEventDisableTiming));
+            CK(cudaEventRecord(E.ev_pfree2, E.st));
+        }
         std::fprintf(stderr, "strata-q36: PCIe-assisted experts: %.0f%% of a batch's slot-less experts (at most %d) over PCIe, "
                      "%.0f MiB staging\n", E.pcie_frac * 100.0, E.pcie_slots, (double) pb / (1 << 20));
     }
@@ -4696,6 +4834,14 @@ int strata::qwen35::run(int argc, char** argv) {
                          "staged over PCIe), %lld on the CPU pool in %.0f ms (pool %.0f ms, PCIe enqueue %.0f ms), %lld slot replacements\n",
                          E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0, E.hy_pcie, E.hy_cpu, E.hy_cpu_ms, E.hy_pool_ms, E.hy_pcie_ms,
                          E.hy_swaps);
+            if (E.pf_on && E.pf_issued)
+                std::fprintf(stderr, "strata-q36: PCIe prefetch: %lld experts copied ahead, %lld of them used (%.1f%%) over %lld layer steps\n",
+                             E.pf_issued, E.pf_used, 100.0 * E.pf_used / E.pf_issued, E.pf_layers);
+            if (E.pr_on && E.pr_tot)
+                std::fprintf(stderr, "strata-q36: next-layer routing guess: %.1f%% of the actual picks predicted (%lld); of the picks without a "
+                             "slot %.1f%% (%lld); %.1f%% of the guessed slot-less experts were used (%lld)\n", 100.0 * E.pr_hit / E.pr_tot,
+                             E.pr_tot, E.pr_sl_tot ? 100.0 * E.pr_sl_hit / E.pr_sl_tot : 0.0, E.pr_sl_tot,
+                             E.pr_pred_sl ? 100.0 * E.pr_pred_sl_ok / E.pr_pred_sl : 0.0, E.pr_pred_sl);
         }
     } report{E, profile_save};
     E.reset();
