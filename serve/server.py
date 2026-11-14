@@ -91,6 +91,15 @@ IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 
 
+def nemotron_vision(tok):
+    """(<img>, <image>, </img>) ids when the tokenizer is Nemotron-H's (those three are its control tokens and it has
+    no <|vision_start|>), else None."""
+    sp = getattr(tok, "special_tokens", None) or {}
+    if "<|vision_start|>" in sp or not all(k in sp for k in ("<img>", "<image>", "</img>")):
+        return None
+    return sp["<img>"], sp["<image>"], sp["</img>"]
+
+
 def popen(what: str, args: list, role: str = "engine", **kw):
     """#735: subprocess.Popen, but Windows' refusal to start a program (WinError 4551, or 1260 when a policy blocks it:
     Smart App Control on a clean Windows 11 blocks an exe that is not signed) is said in words instead of a bare
@@ -5519,11 +5528,11 @@ class Service:
         return req
 
     def start_telemetry(self):
-        """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
+        """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s and the
+        engine's own numbers (decode hit rate, draft acceptance) beside the hardware's."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
-            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+            self.telemetry = Telemetry(extra=self._telemetry_extra,
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -5531,6 +5540,20 @@ class Service:
                 # #1317: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt chunk on a
                 # slow card keeps the GPU at work while the host thread sleeps)
                 self.engine.gpu_busy = lambda: (self.telemetry.snapshot()["now"].get("gpu_util") or 0) >= 10
+
+    def _telemetry_extra(self):
+        """This second's own numbers for the hardware history: tok/s, the decode expert-cache hit rate and how many
+        of the speculative drafts were accepted - the three that decide how fast decode runs."""
+        out = {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
+               "prefill_tok_s_mean": self._prefill_tok_s_mean()}
+        last = getattr(self.engine, "last", None) or {}
+        hit, look = last.get("hits"), last.get("lookups")
+        if hit is not None and look:
+            out["expert_hit"] = round(100.0 * hit / look, 1)
+        off, acc = last.get("drafts_offered"), last.get("drafts_accepted")
+        if off:
+            out["draft_accept"] = round(100.0 * (acc or 0) / off, 1)
+        return out
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
@@ -5887,8 +5910,15 @@ class Service:
                 self.embeddings.keys = None
                 images, ds_pics = [], True
         if images:
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-            start = self.tok.encode(VISION_START, parse_special=True)[0]
+            # Nemotron-H (its vocabulary has <img> / <image> and no <|vision_start|>): the template writes one <image> per
+            # picture, which becomes <img> <image> x n </img> (mtmd's img_beg / img_end for the RADIO projector); the
+            # engine places the rows at the <image> ids
+            nem = nemotron_vision(self.tok)
+            if nem:
+                img_beg, pad, img_end = nem
+            else:
+                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+                start = self.tok.encode(VISION_START, parse_special=True)[0]
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
@@ -5907,7 +5937,15 @@ class Service:
             literal = self.tok.encode(IMAGE_PAD, parse_special=False)
             out, k = [], 0
             for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start:
+                if nem and t == pad:
+                    # every special <image> id is the template's (a literal one in a message is marked and encoded as text)
+                    if k == len(encoded):
+                        raise ValueError("the prompt and its images do not match")
+                    out += [img_beg] + [pad] * encoded[k][1] + [img_end]
+                    k += 1
+                elif nem:
+                    out.append(t)
+                elif t == pad and j > 0 and ids[j - 1] == start:
                     # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                     if k == len(encoded):
                         raise ValueError("the prompt and its images do not match")
@@ -9604,7 +9642,8 @@ def check_request_sampling(req) -> None:
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
 FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
-                      "deepseek41": "deepseek-v4.1-flash"}
+                      "deepseek41": "deepseek-v4.1-flash",
+                      "nemotron_h_moe": "nemotron-3.5-super-vl-120b-a12b"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the

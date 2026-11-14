@@ -214,6 +214,9 @@ macro(strata_cuda_mmq)
     if(STRATA_MMQ_KQUANTS)
       target_compile_definitions(strata_mmq PRIVATE STRATA_MMQ_KQUANTS=1)
     endif()
+    if(_strata_mmq_lowbit)
+      target_compile_definitions(strata_mmq PRIVATE STRATA_MMQ_LOWBIT=1)
+    endif()
     if(_strata_kq_dso)
       # strata_kq: the K-quant MMQ instances with their own copy of ggml_cuda_host.cu's symbols and the static CUDA
       # runtime, next to the engine (libstrata_kq.so / strata_kq.dll); moe_mmq.cu opens it when a model asks for one

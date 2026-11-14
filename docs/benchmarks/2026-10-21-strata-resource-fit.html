@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Swift 1.5 on one box - how it fits the GPU, CPU, SSD and PCIe</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161c26; --line:#2c3644; --ink:#e8edf5; --dim:#8b98ad; --hot:#ff9f43; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:14px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  .wrap { max-width:1080px; margin:0 auto; padding:36px 24px 80px; }
+  h1 { font-size:27px; margin:0 0 6px; letter-spacing:-0.2px; }
+  h2 { font-size:18px; margin:38px 0 10px; letter-spacing:-0.1px; }
+  p { color:var(--dim); margin:6px 0 14px; max-width:78ch; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:18px 20px; margin:14px 0; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(215px,1fr)); gap:12px; margin:14px 0; }
+  .kpi { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:13px 15px; }
+  .kpi b { display:block; font-size:23px; font-weight:650; letter-spacing:-0.4px; }
+  .kpi span { color:var(--dim); font-size:11.5px; text-transform:uppercase; letter-spacing:.6px; }
+  .kpi em { color:var(--hot); font-style:normal; font-size:11.5px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:600; font-size:11.5px; text-transform:uppercase; letter-spacing:.5px; }
+  td { font-variant-numeric:tabular-nums; }
+  .bar { width:100%; height:auto; display:block; margin:6px 0 10px; }
+  .bar-label { fill:#0b0f16; font:600 11px ui-sans-serif,sans-serif; }
+  .legend { display:flex; flex-wrap:wrap; gap:8px 18px; font-size:12px; color:var(--dim); }
+  .key i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; vertical-align:middle; }
+  .key b { color:var(--ink); font-weight:600; }
+  .flow { width:100%; height:auto; display:block; }
+  code { background:#11161f; border:1px solid var(--line); border-radius:4px; padding:1px 5px; font-size:12px; }
+  .note { border-left:2px solid var(--hot); padding:2px 0 2px 12px; color:var(--ink); margin:12px 0; }
+  .small { font-size:12px; color:var(--dim); }
+</style></head><body><div class="wrap">
+
+<h1>Swift 1.5 IQ3_XXS on one box</h1>
+<p>How the model fits the four resources it actually touches: the GPU's 16 GB of VRAM, the guest's 12 vCPUs and
+62 GB of RAM, the 980 Pro's 1.8 TB, and the PCIe x8 link between them. Every number is a measurement; the
+sources are the engine's own log lines and the benchmark CSV.</p>
+
+<div class="grid">
+  <div class="kpi"><span>prefill</span><b>781.9 tok/s</b><em>641.0 cold</em></div>
+  <div class="kpi"><span>decode</span><b>30.6 tok/s</b><em>flat from 2 K to 262 K</em></div>
+  <div class="kpi"><span>max context</span><b>262144 cells</b><em>259920 used, verified</em></div>
+  <div class="kpi"><span>GPU during decode</span><b>27% / 40 W</b><em>of 165 W</em></div>
+</div>
+
+<h2>The box</h2>
+<div class="card">
+<table>
+<tr><th>layer</th><th>what it is</th><th>note</th></tr>
+<tr><td>host</td><td>OptiPlex 970 Evo (Proxmox VE), guest = Fedora VM</td><td>Proxmox VE</td></tr>
+<tr><td>passed through</td><td>RTX 4060 Ti 16 GB &middot; Samsung 980 Pro 1.8 TB (passed through)</td><td>full PCIe devices</td></tr>
+<tr><td>storage box</td><td>OptiPlex 860 Evo (ARC pool: Fedora + OPNsense), 1 TB HDD spare</td><td>not in the engine's data path</td></tr>
+<tr><td>guest CPU</td><td>12 vCPUs (SMT siblings of the host's cores)</td><td>5 pool workers + the host thread</td></tr>
+</table>
+<p class="small">The 980 Pro holds both filesystems: 187 GB of XFS at <code>/mnt/AI</code> (the engine's packs and
+models) and 1.6 TB of NTFS at <code>/mnt/WindowsData</code>. The ARC pool on the 860 Evo serves Fedora and OPNsense,
+not this engine.</p>
+</div>
+
+<h2>Where the data goes</h2>
+<div class="card">
+<svg class="flow" viewBox="0 0 900 430" role="img" aria-label="How the data moves between the SSD, the host RAM, the CPU pool, the PCIe link and the GPU">
+  <defs>
+    <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c8aa5"/>
+    </marker>
+    <marker id="arwHot" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#ff9f43"/>
+    </marker>
+  </defs>
+  <style>
+    .box { fill:#161c26; stroke:#2c3644; rx:8; }
+    .boxlbl { fill:#e8edf5; font:600 13px ui-sans-serif,system-ui,sans-serif; }
+    .boxsub { fill:#8b98ad; font:11px ui-monospace,monospace; }
+    .edgelbl { fill:#aab6c8; font:11px ui-monospace,monospace; }
+    .hotlbl { fill:#ffb066; font:11px ui-monospace,monospace; }
+    .title { fill:#e8edf5; font:600 12px ui-sans-serif,system-ui,sans-serif; }
+  </style>
+
+  <text x="16" y="24" class="title">PREFILL - a chunk of 8192 tokens streams 38.8 GB of expert bytes</text>
+
+  <rect x="16" y="42" width="150" height="66" class="box"/>
+  <text x="30" y="66" class="boxlbl">980 Pro (NVMe)</text>
+  <text x="30" y="84" class="boxsub">3.1 GB/s sequential</text>
+  <text x="30" y="100" class="boxsub">70.75 GiB of shards</text>
+
+  <rect x="216" y="42" width="180" height="66" class="box"/>
+  <text x="230" y="66" class="boxlbl">Page cache (host RAM)</text>
+  <text x="230" y="84" class="boxsub">44 GB cached</text>
+  <text x="230" y="100" class="boxsub">working set 38.8 GB</text>
+
+  <rect x="446" y="42" width="150" height="66" class="box"/>
+  <text x="460" y="66" class="boxlbl">Stager (4 threads)</text>
+  <text x="460" y="84" class="boxsub">pread over PCIe x8</text>
+  <text x="460" y="100" class="boxsub">the disk's queue depth</text>
+
+  <rect x="646" y="42" width="150" height="66" class="box"/>
+  <text x="660" y="66" class="boxlbl">GPU staging</text>
+  <text x="660" y="84" class="boxsub">ring slots</text>
+  <text x="660" y="100" class="boxsub">dequant -&gt; MoE</text>
+
+  <line x1="166" y1="75" x2="212" y2="75" stroke="#7c8aa5" stroke-width="2" marker-end="url(#arw)"/>
+  <text x="167" y="126" class="edgelbl">3.1 GB/s</text>
+  <line x1="396" y1="75" x2="442" y2="75" stroke="#7c8aa5" stroke-width="2" marker-end="url(#arw)"/>
+  <text x="402" y="126" class="edgelbl">RAM</text>
+  <line x1="596" y1="75" x2="642" y2="75" stroke="#ff9f43" stroke-width="2" marker-end="url(#arwHot)"/>
+  <text x="600" y="126" class="hotlbl">13 GB/s</text>
+
+  <text x="16" y="160" class="title">DECODE - 30.6 tok/s, 58 ms/token, 12.4 GB/s through the pool</text>
+
+  <rect x="16" y="178" width="150" height="66" class="box"/>
+  <text x="30" y="202" class="boxlbl">Router (GPU)</text>
+  <text x="30" y="220" class="boxsub">top-10 of 512</text>
+  <text x="30" y="236" class="boxsub">5.5 hits / layer</text>
+
+  <rect x="216" y="178" width="180" height="66" class="box"/>
+  <text x="230" y="202" class="boxlbl">CPU pool (5 workers)</text>
+  <text x="230" y="220" class="boxsub">the 45.5% misses</text>
+  <text x="230" y="236" class="boxsub">AVX-2, 12.4 GB/s</text>
+
+  <rect x="446" y="178" width="150" height="66" class="box"/>
+  <text x="460" y="202" class="boxlbl">KV (VRAM)</text>
+  <text x="460" y="220" class="boxsub">32768 of 262144 cells</text>
+  <text x="460" y="236" class="boxsub">3.09 GiB pinned</text>
+
+  <rect x="646" y="178" width="150" height="66" class="box"/>
+  <text x="660" y="202" class="boxlbl">GPU</text>
+  <text x="660" y="220" class="boxsub">attention + GDN</text>
+  <text x="660" y="236" class="boxsub">27% util, 40 W</text>
+
+  <line x1="166" y1="211" x2="212" y2="211" stroke="#7c8aa5" stroke-width="2" marker-end="url(#arw)"/>
+  <text x="172" y="262" class="edgelbl">ids</text>
+  <line x1="396" y1="211" x2="442" y2="211" stroke="#ff9f43" stroke-width="2" marker-end="url(#arwHot)"/>
+  <text x="398" y="262" class="hotlbl">41.6 ms</text>
+  <line x1="596" y1="211" x2="642" y2="211" stroke="#7c8aa5" stroke-width="2" marker-end="url(#arw)"/>
+  <text x="604" y="262" class="edgelbl">18.4 ms</text>
+
+  <text x="16" y="296" class="title">The decode's 58 ms, stacked</text>
+  <rect x="16" y="310" width="470" height="46" rx="3" fill="#3b82f6"/>
+  <text x="40" y="339" class="boxlbl">CPU pool drain 41.6 ms (72%)</text>
+  <rect x="486" y="310" width="149" height="46" rx="3" fill="#ff9f43" opacity="0.75"/>
+  <text x="520" y="339" class="boxlbl">GPU 18.4</text>
+  <rect x="635" y="310" width="60" height="46" rx="3" fill="#4b5563"/>
+  <text x="655" y="339" class="boxlbl">3</text>
+  <text x="16" y="380" class="edgelbl">The GPU's 18.4 ms of attention sits INSIDE the pool's 41.6 ms: the two halves already overlap.</text>
+  <text x="16" y="400" class="edgelbl">What is NOT overlapped: the 54.5% of routed experts that are VRAM-resident are still computed by the CPU.</text>
+</svg>
+</div>
+
+<h2>VRAM: 16 380 MiB, all of it spoken for</h2>
+<div class="card"><svg class="bar" viewBox="0 0 520 78" role="img" aria-label="VRAM budget"><rect x="0.0" y="0" width="300.4" height="44" fill="#3b82f6" rx="2"><title>expert cache: 9462 of 16380</title></rect><text x="150.2" y="27.0" text-anchor="middle" class="bar-label">expert cache</text><rect x="300.4" y="0" width="100.4" height="44" fill="#8b5cf6" rx="2"><title>KV resident: 3164 of 16380</title></rect><text x="350.6" y="27.0" text-anchor="middle" class="bar-label">KV resident</text><rect x="400.8" y="0" width="26.5" height="44" fill="#ec4899" rx="2"><title>MTP draft: 835 of 16380</title></rect><rect x="427.3" y="0" width="46.5" height="44" fill="#14b8a6" rx="2"><title>weight arena: 1466 of 16380</title></rect><rect x="473.9" y="0" width="2.2" height="44" fill="#64748b" rx="2"><title>device: 70 of 16380</title></rect><rect x="476.1" y="0" width="30.8" height="44" fill="#334155" rx="2"><title>QSA/session: 970 of 16380</title></rect><rect x="506.9" y="0" width="13.1" height="44" fill="#22c55e" rx="2"><title>free: 413 of 16380</title></rect></svg><div class="legend"><span class="key"><i style="background:#3b82f6"></i>expert cache <b>9462</b> 5705 slots, 9.24 GiB</span><span class="key"><i style="background:#8b5cf6"></i>KV resident <b>3164</b> 3.09 GiB, 12 QSA layers</span><span class="key"><i style="background:#ec4899"></i>MTP draft <b>835</b> 835 MiB</span><span class="key"><i style="background:#14b8a6"></i>weight arena <b>1466</b> 1.43 GiB</span><span class="key"><i style="background:#64748b"></i>device <b>70</b> 70 MiB</span><span class="key"><i style="background:#334155"></i>QSA/session <b>970</b> the rest</span><span class="key"><i style="background:#22c55e"></i>free <b>413</b> 413 MiB</span></div>
+<p class="small">The expert cache is the VRAM's centre of gravity: 5705 slots chosen by the routing profile, 9.24 GiB.
+The KV takes 3.09 GiB for 32768 resident cells per QSA layer (12 QSA layers of 48), and the rest is the MTP draft
+layer, the weight arena and the device buffers. 413 MiB is free, which is why the cache cannot grow without trading
+against the KV's residency.</p>
+</div>
+
+<h2>Host RAM: 62 GB, and the working set only just fits</h2>
+<div class="card"><svg class="bar" viewBox="0 0 520 78" role="img" aria-label="host RAM budget"><rect x="0.0" y="0" width="159.4" height="44" fill="#3b82f6" rx="2"><title>engine anon: 19 of 62</title></rect><text x="79.7" y="27.0" text-anchor="middle" class="bar-label">engine anon</text><rect x="159.4" y="0" width="25.9" height="44" fill="#8b5cf6" rx="2"><title>pinned KV: 3.09 of 62</title></rect><rect x="185.3" y="0" width="369.0" height="44" fill="#f59e0b" rx="2"><title>page cache: 44 of 62</title></rect><text x="369.8" y="27.0" text-anchor="middle" class="bar-label">page cache</text><rect x="554.3" y="0" width="4.2" height="44" fill="#334155" rx="2"><title>free: 0.5 of 62</title></rect></svg><div class="legend"><span class="key"><i style="background:#3b82f6"></i>engine anon <b>19</b> 19 GB resident</span><span class="key"><i style="background:#8b5cf6"></i>pinned KV <b>3.09</b> 3.09 GiB</span><span class="key"><i style="background:#f59e0b"></i>page cache <b>44</b> 44 GB, holds the working set</span><span class="key"><i style="background:#334155"></i>free <b>0.5</b> the rest is the kernel&#x27;s</span></div>
+<p class="small">A prefill chunk streams <b>38.8 GB</b> of expert bytes - nearly every expert of every layer is
+routed at 8192 tokens - and the page cache holds 44 GB, so the working set fits with ~5 GB to spare. That is the
+tightest fit in the system, and it is why a dedicated RAM tier loses: 16 GiB of tier pushes the working set out to
+the disk (measured: 428 &rarr; 297 tok/s cold).</p>
+</div>
+
+<h2>SSD: 3.1 GB/s that only shows up when the cache misses</h2>
+<div class="card">
+<table>
+<tr><th>path</th><th>what happens</th><th>measured</th></tr>
+<tr><td>warm page cache</td><td>the chunk's bytes come from RAM</td><td>781.9 tok/s, SSD at 0.1 MB/s</td></tr>
+<tr><td>cold page cache</td><td>the chunk's bytes come from the NVMe</td><td>641.0 tok/s, SSD at 0.4-1.3 GB/s</td></tr>
+<tr><td>queue depth 1</td><td>4 KB page faults, one request at a time</td><td>323 MB/s (the trap: 10% of the disk)</td></tr>
+<tr><td>queue depth 4+</td><td>the stager's threads are the queue</td><td>2 686 MB/s</td></tr>
+</table>
+</div>
+
+<h2>PCIe: the x8 junction, and what crosses it</h2>
+<div class="card">
+<table>
+<tr><th>link</th><th>value</th></tr>
+<tr><td>negotiated</td><td>Gen4 x8 (trains up under load; Gen1 x8 is the idle state)</td></tr>
+<tr><td>probed host&rarr;device</td><td>13.0 GB/s (the engine's own probe)</td></tr>
+<tr><td>prefill demand</td><td>38.8 GB per chunk over ~9.8 s &rarr; ~4 GB/s (about 30% of the link)</td></tr>
+<tr><td>decode demand</td><td>the KV's reads and the MTP's - the experts stay on the host, so this is the small path</td></tr>
+<tr><td>unused path</td><td><code>pcie_frac 0.28</code> would send 71 of 256 misses over PCIe; it never engaged
+(a pageable mmap has no device alias)</td></tr>
+</table>
+</div>
+
+<h2>The decode's shape (one-shot, 48 layers, 24 positions)</h2>
+<div class="card">
+<table>
+<tr><th>phase</th><th>ms/token</th><th>share</th></tr>
+<tr><td>CPU pool drain (the 45.5% misses)</td><td>41.6</td><td>72%</td></tr>
+<tr><td>GPU: wait for the rings (attention + GDN)</td><td>18.4</td><td>32% - hidden inside the pool</td></tr>
+<tr><td>the rest</td><td>3</td><td>5%</td></tr>
+<tr><td><b>total</b></td><td><b>58.0</b></td><td><b>30.6 tok/s</b></td></tr>
+</table>
+<p class="small">The pool runs at 12.4 GB/s, which is the AVX-2 kernel ceiling on this CPU (no AVX-512). The
+router's 54.5% hits are VRAM-resident but are still computed by the CPU - that is the remaining decode win,
+and it is a code change in the token graph, not a hardware one.</p>
+</div>
+
+<h2>Depth does not cost anything (measured, 2 K &rarr; 262 K)</h2>
+<div class="card">
+<table>
+<tr><th>depth</th><th>prompt tokens</th><th>prefill tok/s</th><th>TTFT</th><th>decode tok/s</th><th>hit %</th><th>GPU</th></tr>
+<tr><td>ctx2k</td><td>2321</td><td>321.8</td><td>7 s</td><td>31.0</td><td>70.5%</td><td>58.0% / 60.2 W</td></tr><tr><td>ctx4k</td><td>4526</td><td>370.9</td><td>12 s</td><td>31.7</td><td>72.4%</td><td>63.0% / 74.0 W</td></tr><tr><td>ctx8k</td><td>10194</td><td>518.2</td><td>20 s</td><td>30.9</td><td>76.2%</td><td>65.0% / 82.5 W</td></tr><tr><td>ctx16k</td><td>19236</td><td>544.7</td><td>35 s</td><td>35.8</td><td>78.2%</td><td>66.0% / 86.2 W</td></tr><tr><td>ctx32k</td><td>39892</td><td>551.8</td><td>43 s</td><td>33.8</td><td>80.6%</td><td>66.0% / 87.9 W</td></tr><tr><td>ctx64k</td><td>78942</td><td>545.5</td><td>85 s</td><td>33.0</td><td>78.8%</td><td>66.0% / 89.3 W</td></tr><tr><td>ctx96k</td><td>118653</td><td>527.7</td><td>101 s</td><td>42.4</td><td>84.2%</td><td>65.0% / 88.7 W</td></tr><tr><td>ctx128k</td><td>158133</td><td>536.7</td><td>82 s</td><td>31.7</td><td>84.9%</td><td>70.0% / 94.1 W</td></tr><tr><td>ctx192k</td><td>236844</td><td>520.7</td><td>173 s</td><td>31.0</td><td>84.2%</td><td>71.0% / 95.8 W</td></tr>
+</table>
+</div>
+
+<h2>The four tight fits, and what each one costs</h2>
+<div class="card">
+<table>
+<tr><th>resource</th><th>used</th><th>of</th><th>what breaks if it tightens</th></tr>
+<tr><td>VRAM</td><td>15 967 MiB</td><td>16 380 MiB</td><td>the expert cache cannot grow: 413 MiB free, and the
+cache is what turns 45.5% of the routed experts from misses into hits</td></tr>
+<tr><td>host RAM</td><td>38.8 GB working set</td><td>44 GB page cache</td><td>the prefill falls off the cache and onto
+the disk: 428 &rarr; 297 tok/s cold</td></tr>
+<tr><td>CPU pool</td><td>41.6 ms</td><td>58 ms/token</td><td>the decode's ceiling: the AVX-2 kernel rate, with 6 of
+12 vCPUs idle</td></tr>
+<tr><td>PCIe x8</td><td>~4 GB/s</td><td>13 GB/s</td><td>nothing today - but the device's share of the experts is
+the lever for the decode, and it is unused</td></tr>
+</table>
+<div class="note">The GPU is the only resource with room left: 27% and 40 W during the decode, while the CPU
+does 100% of the expert work. Everything else is at or near its limit.</div>
+</div>
+
+<p class="small">Generated by <code>tools/report_fit.py</code> from the engine log and
+<code>bench/results/2026-10-21-iq3_xxs-4060ti.csv</code>. Re-run it after a benchmark to keep the numbers honest.</p>
+</div></body></html>

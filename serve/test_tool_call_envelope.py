@@ -81,6 +81,66 @@ class DriftedEnvelope(unittest.TestCase):
         self.assertEqual(text(whole), "Let me run it.Done.")
 
 
+class DriftedTerminator(unittest.TestCase):
+    """A call whose envelope drifted by its terminator: the model wrote the template's form but
+    closed it with the wrapper's own `</tool_call>` where the template's `</function>` belongs.
+
+    The parameters are complete, so the call is a call - but the walk had no follower it accepted
+    for the last parameter's close, so the whole block came back as TEXT and the client had
+    nothing to dispatch.  0.2.13 (#4427) accepts the wrapper's own tag as the value's end whatever
+    the recovery setting is, so the block is read with it on and with it off."""
+
+    def body(self, closer):
+        return (f"{frontend.CALL_START}\n<function=shell>\n<parameter=cmd>\nls\n</parameter>\n{closer}")
+
+    def test_the_wrapper_closes_the_call(self):
+        raw = self.body(frontend.CALL_END)
+        for width in (0, 1, 3, 9):
+            with self.subTest(width=width):
+                evs, p = run(raw, width, tools=TOOLS, recover=True)
+                self.assertEqual(calls(evs), [("shell", {"cmd": "ls"})])
+                self.assertEqual(text(evs), "")
+                self.assertEqual(p.unread, 0)
+
+    def test_the_call_is_read_with_the_recovery_off_too(self):
+        # #4427: the wrapper's tag ends the last value's walk on the conservative path as well, so nothing is lost
+        # whether the config turns the recovery on or leaves it off.
+        raw = self.body(frontend.CALL_END)
+        for width in (0, 1, 3, 9):
+            with self.subTest(width=width):
+                evs, p = run(raw, width, tools=TOOLS)
+                self.assertEqual(calls(evs), [("shell", {"cmd": "ls"})])
+                self.assertEqual(p.unread, 0)
+
+    def test_the_template_form_is_unchanged(self):
+        raw = self.body(frontend.FUNC_END + frontend.CALL_END)
+        for recover in (False, True):
+            with self.subTest(recover=recover):
+                evs, p = run(raw, 0, tools=TOOLS, recover=recover)
+                self.assertEqual(calls(evs), [("shell", {"cmd": "ls"})])
+                self.assertEqual(text(evs), "")
+                self.assertEqual(p.unread, 0)
+
+    def test_a_value_that_documents_the_tags_is_kept_whole(self):
+        # #210: a value that contains </parameter> and </tool_call> is one value, not two calls.
+        value = ("Close each value with </parameter> and the call with </function></tool_call>.\n"
+                 "<parameter=x>\nnot a parameter\n</parameter>\nend")
+        raw = (f"{frontend.CALL_START}\n<function=shell>\n<parameter=cmd>\n{value}\n</parameter>\n"
+               f"{frontend.FUNC_END}\n{frontend.CALL_END}")
+        for recover in (False, True):
+            with self.subTest(recover=recover):
+                evs, p = run(raw, 0, tools=TOOLS, recover=recover)
+                self.assertEqual(calls(evs), [("shell", {"cmd": value})])
+                self.assertEqual(text(evs), "")
+
+    def test_a_call_after_a_drifted_terminator_is_still_a_call(self):
+        raw = (self.body(frontend.CALL_END) + "\n"
+               + f"{frontend.CALL_START}\n<function=ns.web_search>\n<parameter=q>\nx\n</parameter>\n"
+               + frontend.FUNC_END + "\n" + frontend.CALL_END)
+        evs, p = run(raw, 5, tools=TOOLS, recover=True)
+        self.assertEqual(calls(evs), [("shell", {"cmd": "ls"}), ("ns.web_search", {"q": "x"})])
+
+
 class OnlyDeclaredTools(unittest.TestCase):
     def test_a_call_for_another_tool_stays_text(self):
         raw = body("<function=get_indicators>", "symbol", "600076")

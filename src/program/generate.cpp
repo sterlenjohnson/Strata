@@ -137,6 +137,9 @@
 #include "strata/core/family_layout.hpp"
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
+#if defined(STRATA_HAVE_NEMOTRON_H)
+#include "strata/nemotron_h/engine.hpp"
+#endif
 #endif
 #if defined(_WIN32)
 #include <windows.h>
@@ -3306,7 +3309,9 @@ int main(int argc, char** argv) {
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
-#if defined(STRATA_HAVE_QWEN35)
+#if defined(STRATA_HAVE_QWEN35) && defined(STRATA_HAVE_NEMOTRON_H)
+            std::printf("qwen4exp qwen35moe nemotron_h_moe\n");
+#elif defined(STRATA_HAVE_QWEN35)
             std::printf("qwen4exp qwen35moe\n");
 #else
             std::printf("qwen4exp\n");
@@ -3372,14 +3377,21 @@ int main(int argc, char** argv) {
     // goes on below exactly as before.  Only the architecture string is read (the header of --native's shard).
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
-        bool qwen35 = false;
+        bool qwen35 = false, nemotron_h = false;
         try {
             const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
             qwen35 = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe;
+            nemotron_h = strata::model_family(meta) == strata::ModelFamily::NemotronHMoe;
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
         }
         if (qwen35) return strata::qwen35::run(argc, argv);
+#if defined(STRATA_HAVE_NEMOTRON_H)
+        // Nemotron-H MoE (nemotron_h_moe) the same way: its own engine path (src/nemotron_h)
+        if (nemotron_h) return strata::nemotron_h::run(argc, argv);
+#else
+        (void) nemotron_h;
+#endif
         break;
     }
 #endif
@@ -21461,8 +21473,15 @@ int main(int argc, char** argv) {
         if (o.expert_cache > 0) {
             const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t hl = drive.d.hit_ready + drive.d.hit_late;
-            std::printf("%-24s %lld of %lld layers the hit work was DONE when the pool returned\n",
-                        "  R4 overlap", (long long) drive.d.hit_ready, (long long) hl);
+            // "0 of 0" means the counter never ran, not that nothing overlapped: say which it was
+            if (drive.d.hit_launched == 0)
+                std::printf("%-24s the hit path never ran on the device (no launches to observe)\n",
+                            "  R4 overlap");
+            else
+                std::printf("%-24s %lld of %lld layers the hit work was DONE when the pool returned "
+                            "(%lld layers launched it)\n",
+                            "  R4 overlap", (long long) drive.d.hit_ready, (long long) hl,
+                            (long long) drive.d.hit_launched);
             std::printf("%-24s %lld of %lld = %.4f      (%lld admitted, %lld refused, cache %.4f%% full)\n",
                         "  R4 expert-cache hits", (long long) drive.d.cache_hits, (long long) look,
                         look > 0 ? (double) drive.d.cache_hits / (double) look : 0.0,

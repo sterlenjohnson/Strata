@@ -249,8 +249,14 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
             err = "missing " + name;
             return false;
         }
-        bool same = t->shape.size() == shape.size();
-        for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
+        // trailing unit dimensions name the same data ([3072, 1] is the [3072] vector: Ornith-1.5-122B's
+        // ffn_gate_inp_shexp is written that way), so they are dropped on both sides before the comparison
+        std::vector<uint64_t> got_s(t->shape.begin(), t->shape.end());
+        std::vector<int64_t> want_s(shape.begin(), shape.end());
+        while (got_s.size() > 1 && got_s.back() == 1) got_s.pop_back();
+        while (want_s.size() > 1 && want_s.back() == 1) want_s.pop_back();
+        bool same = got_s.size() == want_s.size();
+        for (size_t i = 0; same && i < want_s.size(); ++i) same = got_s[i] == (uint64_t) want_s[i];
         if (!same) {
             std::string got, want;
             for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);

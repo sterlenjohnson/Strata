@@ -29,6 +29,9 @@ inline constexpr size_t kNativeActBytes =
 /// and it grows with the compiled expert width (1024 values as Q8_K need 1168).
 inline constexpr size_t kNativeHBytes =
     native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 1024;
+/// The widest expert FFN the pool's native row buffers hold (ExpertPool::SplitBufMulti::ff): the compiled width, so
+/// native_fmt refuses a wider layer instead of writing past the buffer.
+inline constexpr int kNativeMaxFF = (int) strata::core::kCompiledGeometry.n_ff;
 
 /// Arithmetic fixed for one pool batch. WindowInvariant preserves the legacy singleton result at every width.
 enum class NativeArithmetic { Default, WindowInvariant };
