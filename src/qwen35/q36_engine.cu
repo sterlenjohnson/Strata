@@ -4912,7 +4912,15 @@ int strata::qwen35::run(int argc, char** argv) {
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) _putenv_s("CUDA_MODULE_LOADING", "EAGER");
 #endif
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
-    if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
+    // STRATA_Q36_MAX_CHUNK=N (off by default: 4096): a bigger --chunk cap, up to 16384.  Every non-resident expert crosses PCIe once per
+    // chunk, so a bus-bound prompt (Ornith, Super-VL) speeds up with the chunk; the activations are sized by the chunk
+    // (~0.3-0.6 MB a row) and come out of the expert slots, so decode can lose residency - a prompt-heavy setting.
+    int chunk_cap = 4096;
+    if (const char* cc = std::getenv("STRATA_Q36_MAX_CHUNK")) chunk_cap = std::max(4096, std::min(16384, std::atoi(cc)));
+    if (chunk < 0 || chunk > chunk_cap || ctx < 256) {
+        std::fprintf(stderr, "strata-q36: bad --chunk / --max-context (--chunk at most %d; STRATA_Q36_MAX_CHUNK raises it to 16384)\n", chunk_cap);
+        return 2;
+    }
     Model m;
     std::string err;
     try {
@@ -4970,7 +4978,7 @@ int strata::qwen35::run(int argc, char** argv) {
             const double fr_gib = (double) fr / GiB;
             chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
         }
-        if (const char* cv = std::getenv("STRATA_Q36_CHUNK")) chunk = std::max(256, std::min(4096, std::atoi(cv)));   // force a chunk (512: the old default)
+        if (const char* cv = std::getenv("STRATA_Q36_CHUNK")) chunk = std::max(256, std::min(chunk_cap, std::atoi(cv)));   // force a chunk (512: the old default)
         if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);

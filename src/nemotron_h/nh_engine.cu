@@ -154,6 +154,7 @@ struct Model {
     int n_mamba = 0, n_attn = 0, n_moe = 0;
     // the MTP block (blk.<n_layers>): eh_proj over [enorm(e) | hnorm(h)], attention + MoE, shared_head_norm
     bool has_mtp = false;
+    bool mtp_in_file = false;         // the file has the block (has_mtp is false when --no-mtp-block left it on disk)
     Layer mtp_attn, mtp_moe;          // its attention (KV index n_attn) and its MoE (slot index n_moe)
     const float* mtp_post_norm = nullptr;
     Mat eh_proj;
@@ -600,7 +601,14 @@ bool load(const std::string& path, Model& m, std::string& err) {
         }
     }
     if (m.n_attn == 0 || g.H % std::max(1, g.HKV)) { err = "no attention layer, or heads not a multiple of KV heads"; return false; }
-    m.has_mtp = nextn > 0;
+    // --no-mtp-block (STRATA_NH_NO_MTP_BLOCK=1): the file's MTP block is not loaded (no --mtp drafts; its attention and
+    // projection weights, its MoE's expert slots and its K / V stay off the card - that room goes to the expert slots).
+    // The main layers' math does not change, so greedy text without --mtp is the same (the slot tables can differ).
+    const char* no_mtp_env = std::getenv("STRATA_NH_NO_MTP_BLOCK");
+    const bool skip_mtp = no_mtp_env != nullptr && std::string(no_mtp_env) != "0";
+    m.mtp_in_file = nextn > 0;
+    m.has_mtp = nextn > 0 && !skip_mtp;
+    if (nextn > 0 && skip_mtp) std::fprintf(stderr, "strata-nh: the MTP block is not loaded (--no-mtp-block)\n");
     if (m.has_mtp) {
         const int64_t l = g.n_layers;
         m.eh_proj = mat(L(l, "nextn.eh_proj.weight"));
@@ -2423,15 +2431,20 @@ size_t mem_available() {
 /// The expert profile (Flash-Next's expert-profile.bin idea for this family): per MoE slot index (the main layers,
 /// then the MTP block) every expert's routing count.  'NHP1', n_moe, n_expert, then f32 [n_moe][n_expert].  The slots
 /// start with each layer's most-routed experts instead of 0 .. S - 1.
-bool load_profile(const std::string& path, int n_moe, int E, std::vector<std::vector<double>>& out) {
+/// `mtp_skew`: the file has an MTP block that this run did (+1: the profile may lack its row, which starts at 0) or
+/// did not (-1: the profile's last row is the block's and is ignored) load - a profile fits with or without
+/// --no-mtp-block.
+bool load_profile(const std::string& path, int n_moe, int E, std::vector<std::vector<double>>& out, int mtp_skew = 0) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
     int32_t hd[3];
     f.read((char*) hd, sizeof hd);
-    if (!f || hd[0] != 0x3150484e || hd[1] != n_moe || hd[2] != E) return false;
+    if (!f || hd[0] != 0x3150484e || hd[2] != E) return false;
+    const bool fits = hd[1] == n_moe || (mtp_skew > 0 && hd[1] == n_moe - 1) || (mtp_skew < 0 && hd[1] == n_moe + 1);
+    if (!fits) return false;
     out.assign((size_t) n_moe, std::vector<double>((size_t) E, 0.0));
     std::vector<float> row((size_t) E);
-    for (int i = 0; i < n_moe; ++i) {
+    for (int i = 0; i < std::min<int>(n_moe, hd[1]); ++i) {
         f.read((char*) row.data(), (std::streamsize) (E * 4));
         if (!f) return false;
         for (int x = 0; x < E; ++x) out[(size_t) i][(size_t) x] = row[(size_t) x];
@@ -2573,7 +2586,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int slots,
     if (S_ < 0) S_ = 0;
     size_t used = 0;
     std::vector<std::vector<double>> prof;
-    const bool have_prof = !profile.empty() && load_profile(profile, (int) all.size(), g.E, prof);
+    const bool have_prof = !profile.empty() && load_profile(profile, (int) all.size(), g.E, prof,
+                                                                   m.mtp_in_file ? (m.has_mtp ? 1 : -1) : 0);
     if (!profile.empty())
         std::fprintf(stderr, "strata-nh: expert profile %s: %s\n", profile.c_str(), have_prof ? "loaded" : "not usable, slots start at 0 .. S-1");
 
@@ -3020,6 +3034,13 @@ int strata::nemotron_h::run(int argc, char** argv) {
             else std::fprintf(stderr, "strata-nh: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N drafts)\n",
                               v.c_str());
         }
+        else if (a == "--no-mtp-block") {   // the file's MTP block stays on disk (no --mtp drafts, more room for expert slots)
+#if !defined(_WIN32)
+            setenv("STRATA_NH_NO_MTP_BLOCK", "1", 1);
+#else
+            _putenv_s("STRATA_NH_NO_MTP_BLOCK", "1");
+#endif
+        }
         else if (a == "--dflash") dflash_path = next();
         else if (a == "--dflash-n") dflash_n = std::atoi(next().c_str());
         else if (a == "--tokens-file") tokens_file = next();
@@ -3055,7 +3076,7 @@ int strata::nemotron_h::run(int argc, char** argv) {
             if (val) ++i;
         } else {
             std::fprintf(stderr,
-                         "usage: strata-nh --model GGUF [--max-context 32768] [--chunk 1024] [--mtp N] [--expert-vram GiB]\n"
+                         "usage: strata-nh --model GGUF [--max-context 32768] [--chunk 1024] [--mtp N] [--no-mtp-block] [--expert-vram GiB]\n"
                          "       [--expert-slots N] [--hybrid-rows 64] [--cpu-threads N] [--stream-ring 64] [--pin-experts]\n"
                          "       [--kv fp16|q8_0|q4_0] [--nvfp4 q8|native] [--vram-reserve-mib 1024] [--pcie-frac 0] [--pcie-max 48] [--prefetch 0] [--no-arena]\n"
                          "       [--expert-profile F] [--expert-profile-save F] [--adapt-every 32] [--adapt-swaps 8]\n"
@@ -3070,7 +3091,15 @@ int strata::nemotron_h::run(int argc, char** argv) {
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
 #endif
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-nh: --mtp takes 0 .. 7 drafts\n"); return 2; }
-    if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-nh: bad --chunk / --max-context\n"); return 2; }
+    // STRATA_NH_MAX_CHUNK=N (off by default: 4096): a bigger --chunk cap, up to 16384.  Every non-resident expert crosses PCIe once per
+    // chunk, so a bus-bound prompt (Ornith, Super-VL) speeds up with the chunk; the activations are sized by the chunk
+    // (~0.3-0.6 MB a row) and come out of the expert slots, so decode can lose residency - a prompt-heavy setting.
+    int chunk_cap = 4096;
+    if (const char* cc = std::getenv("STRATA_NH_MAX_CHUNK")) chunk_cap = std::max(4096, std::min(16384, std::atoi(cc)));
+    if (chunk < 0 || chunk > chunk_cap || ctx < 256) {
+        std::fprintf(stderr, "strata-nh: bad --chunk / --max-context (--chunk at most %d; STRATA_NH_MAX_CHUNK raises it to 16384)\n", chunk_cap);
+        return 2;
+    }
     if (chunk == 0) chunk = 2048;   // a prompt chunk streams every non-resident expert once: bigger pays it less often
     Model m;
     std::string err;
@@ -3138,6 +3167,8 @@ int strata::nemotron_h::run(int argc, char** argv) {
         }
     } report{E};
     E.reset();
+    if (mtp_d > 0 && !m.has_mtp && m.mtp_in_file)
+        std::fprintf(stderr, "strata-nh: --mtp %d ignored: --no-mtp-block left the MTP block on disk\n", mtp_d);
     E.mtp_d = m.has_mtp ? mtp_d : 0;
     if (warm) E.warmup();
     if (serve_mode) return serve(E);
