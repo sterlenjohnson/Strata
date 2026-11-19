@@ -442,6 +442,37 @@ struct Engine {
     float *h_rlog = nullptr, *h_xin = nullptr, *h_acc = nullptr, *h_e = nullptr, *h_eg = nullptr, *h_logits = nullptr,
           *h_valid = nullptr;
     double t_cpu = 0, t_wait = 0;
+    // HY4_CACHE_BONUS=b (opt-in, default 0: off): b added to the selection score (not the weight) of an expert whose
+    // gate / up / down rows are in the page cache - the 14th-16th picks have ~1e-4 margins, so a resident expert wins
+    // a near-tie instead of a cold read.  Residency from mincore over each layer's expert tensors, every 16 forwards.
+    float cache_bonus = 0.0f;
+    std::vector<std::vector<uint8_t>> resident;   // [layer][expert]
+    int64_t forwards = 0, bonus_flips = 0, picks_total = 0, picks_resident = 0;
+
+    static void resident_of(const Tensor& t, int nexp, std::vector<uint8_t>& out) {   // out[e] &= every page of e in
+        const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+        const uintptr_t a0 = (uintptr_t) t.data & ~(uintptr_t) (pg - 1);
+        const uintptr_t a1 = ((uintptr_t) t.data + t.bytes + pg - 1) & ~(uintptr_t) (pg - 1);
+        std::vector<unsigned char> v((a1 - a0) / pg);
+        if (mincore((void*) a0, a1 - a0, v.data()) != 0) return;
+        const size_t per = t.bytes / (size_t) nexp;
+        for (int e = 0; e < nexp; ++e) {
+            const uintptr_t b0 = (uintptr_t) t.data + (size_t) e * per, b1 = b0 + per;
+            bool in = true;
+            for (uintptr_t q2 = b0 & ~(uintptr_t) (pg - 1); q2 < b1 && in; q2 += pg) in = (v[(q2 - a0) / pg] & 1) != 0;
+            out[(size_t) e] &= in ? 1 : 0;
+        }
+    }
+    void refresh_resident() {
+        resident.assign((size_t) nl, std::vector<uint8_t>((size_t) nexp, 1));
+        for (int il = 0; il < nl; ++il) {
+            GLayer& l = L[(size_t) il];
+            if (l.dense) continue;
+            resident_of(*l.gexp, nexp, resident[(size_t) il]);
+            resident_of(*l.uexp, nexp, resident[(size_t) il]);
+            resident_of(*l.dexp, nexp, resident[(size_t) il]);
+        }
+    }
 
     void load(const std::string& dir, int c, int threads) {
         pk.kv["pack_dir"] = dir;
@@ -607,6 +638,7 @@ struct Engine {
         CK(cudaFuncSetAttribute(attn_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
         if ((size_t) (KD + ctx) * 4 > 96 * 1024) die("--ctx too large for the attention kernel's shared memory (at most ~24k)");
         P = new Pool(threads);
+        if (const char* cb = std::getenv("HY4_CACHE_BONUS")) cache_bonus = std::max(0.0f, (float) std::atof(cb));
     }
 
     void dumps(const char* nm, int il, const float* d, size_t per, int nt) {
@@ -681,9 +713,19 @@ struct Engine {
         for (int t = 0; t < nt; ++t) {
             const float* lg = h_rlog + (size_t) t * nexp;
             std::vector<float> pr((size_t) nexp), sel((size_t) nexp);
+            const int il_ = (int) (&l - L.data());
             for (int e2 = 0; e2 < nexp; ++e2) {
                 pr[(size_t) e2] = 1.0f / (1.0f + std::exp(-lg[e2]));
                 sel[(size_t) e2] = pr[(size_t) e2] + l.router_b[(size_t) e2];
+            }
+            std::vector<int> plain;
+            if (cache_bonus > 0.0f && !resident.empty()) {   // (the picks without the bonus, to count the changes)
+                std::vector<int> ix((size_t) nexp);
+                for (int e2 = 0; e2 < nexp; ++e2) ix[(size_t) e2] = e2;
+                std::partial_sort(ix.begin(), ix.begin() + kexp, ix.end(), [&](int a, int b) { return sel[(size_t) a] > sel[(size_t) b]; });
+                plain.assign(ix.begin(), ix.begin() + kexp);
+                for (int e2 = 0; e2 < nexp; ++e2)
+                    if (resident[(size_t) il_][(size_t) e2]) sel[(size_t) e2] += cache_bonus;
             }
             std::vector<int> idx((size_t) nexp);
             for (int e2 = 0; e2 < nexp; ++e2) idx[(size_t) e2] = e2;
@@ -693,6 +735,12 @@ struct Engine {
             for (int k = 0; k < kexp; ++k) ws += pr[(size_t) idx[(size_t) k]];
             ws = std::max(ws, 6.103515625e-5f);
             for (int k = 0; k < kexp; ++k) picks.push_back({t, idx[(size_t) k], pr[(size_t) idx[(size_t) k]] / ws * scale});
+            if (!resident.empty())
+                for (int k = 0; k < kexp; ++k) {
+                    ++picks_total;
+                    picks_resident += resident[(size_t) il_][(size_t) idx[(size_t) k]];
+                    if (!plain.empty() && std::find(plain.begin(), plain.end(), idx[(size_t) k]) == plain.end()) ++bonus_flips;
+                }
             if (dump) {
                 std::printf("TOPK %d", (int) (&l - L.data()));
                 for (int k = 0; k < kexp; ++k) std::printf(" %d:%.4f", picks[picks.size() - (size_t) kexp + (size_t) k].e, picks[picks.size() - (size_t) kexp + (size_t) k].w);
@@ -708,21 +756,32 @@ struct Engine {
         for (int t = 0; t < nt; ++t)
             ggml_get_type_traits_cpu(tg->vec_dot_type)->from_float(h_xin + (size_t) t * lat, xq.data() + (size_t) t * xq_b, lat);
         const size_t np = picks.size();
+        // the window's picks grouped by expert: each expert's rows read once for all its tokens
+        std::vector<size_t> ord(np);
+        for (size_t i = 0; i < np; ++i) ord[i] = i;
+        std::sort(ord.begin(), ord.end(), [&](size_t a2, size_t b2) { return picks[a2].e < picks[b2].e; });
+        std::vector<size_t> gs;   // group starts in ord
+        for (size_t i = 0; i < np; ++i)
+            if (i == 0 || picks[ord[i]].e != picks[ord[i - 1]].e) gs.push_back(i);
+        gs.push_back(np);
+        const size_t ng = gs.size() - 1;
         std::vector<float> gu(np * 2 * (size_t) ff);
-        P->parallel_for((int64_t) (np * 2 * (size_t) ff), [&](int64_t a, int64_t b) {
-            for (int64_t i = a; i < b; ++i) {
-                const size_t pi = (size_t) i / (2 * (size_t) ff), r = (size_t) i % (2 * (size_t) ff);
-                const Pick& pc = picks[pi];
-                const Mat m = mat(r < (size_t) ff ? *l.gexp : *l.uexp, pc.e);
-                const size_t row = r % (size_t) ff;
-                tg->vec_dot(lat, &gu[pi * 2 * (size_t) ff + r], 0, m.w + row * m.rb, 0, xq.data() + (size_t) pc.t * xq_b, 0, 1);
+        P->parallel_for((int64_t) (ng * 2 * (size_t) ff), [&](int64_t a2, int64_t b2) {
+            for (int64_t i = a2; i < b2; ++i) {
+                const size_t gi = (size_t) i / (2 * (size_t) ff), r = (size_t) i % (2 * (size_t) ff);
+                const Mat m = mat(r < (size_t) ff ? *l.gexp : *l.uexp, picks[ord[gs[gi]]].e);
+                const uint8_t* wr = m.w + (r % (size_t) ff) * m.rb;
+                for (size_t k = gs[gi]; k < gs[gi + 1]; ++k) {
+                    const size_t pi = ord[k];
+                    tg->vec_dot(lat, &gu[pi * 2 * (size_t) ff + r], 0, wr, 0, xq.data() + (size_t) picks[pi].t * xq_b, 0, 1);
+                }
             }
         });
         const size_t hq_b = ggml_row_size(td->vec_dot_type, ff);
         std::vector<uint8_t> hq(np * hq_b);
-        P->parallel_for((int64_t) np, [&](int64_t a, int64_t b) {
+        P->parallel_for((int64_t) np, [&](int64_t a2, int64_t b2) {
             std::vector<float> act((size_t) ff);
-            for (int64_t pi = a; pi < b; ++pi) {
+            for (int64_t pi = a2; pi < b2; ++pi) {
                 const float* gp = &gu[(size_t) pi * 2 * (size_t) ff];
                 for (int i = 0; i < ff; ++i) {
                     float gv = gp[i], uv = gp[(size_t) ff + i];
@@ -736,11 +795,15 @@ struct Engine {
             }
         });
         std::vector<float> dn(np * (size_t) lat);
-        P->parallel_for((int64_t) (np * (size_t) lat), [&](int64_t a, int64_t b) {
-            for (int64_t i = a; i < b; ++i) {
-                const size_t pi = (size_t) i / (size_t) lat, r = (size_t) i % (size_t) lat;
-                const Mat m = mat(*l.dexp, picks[pi].e);
-                td->vec_dot(ff, &dn[(size_t) i], 0, m.w + r * m.rb, 0, hq.data() + pi * hq_b, 0, 1);
+        P->parallel_for((int64_t) (ng * (size_t) lat), [&](int64_t a2, int64_t b2) {
+            for (int64_t i = a2; i < b2; ++i) {
+                const size_t gi = (size_t) i / (size_t) lat, r = (size_t) i % (size_t) lat;
+                const Mat m = mat(*l.dexp, picks[ord[gs[gi]]].e);
+                const uint8_t* wr = m.w + r * m.rb;
+                for (size_t k = gs[gi]; k < gs[gi + 1]; ++k) {
+                    const size_t pi = ord[k];
+                    td->vec_dot(ff, &dn[pi * (size_t) lat + r], 0, wr, 0, hq.data() + pi * hq_b, 0, 1);
+                }
             }
         });
         std::fill(h_acc, h_acc + (size_t) nt * lat, 0.0f);
@@ -753,6 +816,8 @@ struct Engine {
     void forward(const int* tk, int nt, bool want_logits) {
         const int64_t p0 = (int64_t) toks.size();
         if (p0 + nt > ctx) die("context full");
+        if (std::getenv("HY4_RESIDENCY") != nullptr || cache_bonus > 0.0f)
+            if (forwards++ % 16 == 0) refresh_resident();
         for (int t = 0; t < nt; ++t) toks.push_back(tk[t]);
         const int KD = kvr + rd;
         // embeddings (host rows, Q8_0 / BF16 dequantized)
@@ -881,6 +946,7 @@ int main(int argc, char** argv) {
     std::string pack, ids;
     int n = 16, threads = 8, ctx = 4096, teacher = -1;
     bool dump = false, bench = false;
+    int repeats = 1;   // --repeats R: decode R times from the prompt's end (each rewinds to it)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) hy4::die(a + " needs a value"); return argv[++i]; };
@@ -892,6 +958,7 @@ int main(int argc, char** argv) {
         else if (a == "--teacher") teacher = std::stoi(next());
         else if (a == "--dump-sums") dump = true;
         else if (a == "--bench") bench = true;
+        else if (a == "--repeats") repeats = std::stoi(next());
         else hy4::die("unknown option " + a);
     }
     if (pack.empty() || ids.empty()) hy4::die("usage: strata-hy4 --pack DIR --ids 1,2,3 [--n 16] [--teacher K] [--threads N] [--ctx N] [--dump-sums] [--bench]");
@@ -922,6 +989,9 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         std::printf("TF agreement %d / %d\n", agree, total);
+        if (E.picks_total)
+            std::printf("TF cache bonus %.3f: picks resident %.1f%%, changed by the bonus %.2f%%\n", E.cache_bonus,
+                        100.0 * E.picks_resident / E.picks_total, 100.0 * E.bonus_flips / E.picks_total);
         return 0;
     }
     // the prompt in windows of kMaxT (dump: one at a time, the oracle's order of sums)
@@ -932,23 +1002,35 @@ int main(int argc, char** argv) {
         E.forward(&prompt[i], k, i + (size_t) k == prompt.size());
     }
     const double pp_ms = ms(t_pp, now());
-    E.t_cpu = E.t_wait = 0;
-    std::printf("OUT");
-    const auto t_tg = now();
-    int made = 0;
-    for (int k = 0; k < n; ++k) {
-        const int best = E.argmax();
-        std::printf(" %d", best);
-        std::fflush(stdout);
-        ++made;
-        if (best == (int) E.pk.num("eos_token_id", -1)) break;
-        if (k + 1 < n) E.forward(&best, 1, true);
+    std::fprintf(stderr, "strata-hy4: prompt %zu tokens in %.1f s: %.2f tok/s\n", prompt.size(), pp_ms / 1000.0,
+                 prompt.size() / (pp_ms / 1000.0));
+    const size_t depth = E.toks.size();
+    std::vector<float> first(E.h_logits, E.h_logits + E.vocab);
+    for (int rep = 0; rep < repeats; ++rep) {
+        E.toks.resize(depth);   // (the cache rows past it are overwritten as the decode goes)
+        std::copy(first.begin(), first.end(), E.h_logits);
+        E.t_cpu = E.t_wait = 0;
+        std::printf("OUT");
+        const auto t_tg = now();
+        int made = 0;
+        for (int k = 0; k < n; ++k) {
+            const int best = E.argmax();
+            std::printf(" %d", best);
+            std::fflush(stdout);
+            ++made;
+            if (best == (int) E.pk.num("eos_token_id", -1)) break;
+            if (k + 1 < n) E.forward(&best, 1, true);
+        }
+        std::printf("\n");
+        const double tg_ms = ms(t_tg, now());
+        if (E.picks_total)
+            std::fprintf(stderr, "strata-hy4: cache bonus %.3f: picks resident %.1f%%, changed by the bonus %.2f%%\n", E.cache_bonus,
+                         100.0 * E.picks_resident / E.picks_total, 100.0 * E.bonus_flips / E.picks_total);
+        E.picks_total = E.picks_resident = E.bonus_flips = 0;
+        std::fprintf(stderr, "strata-hy4: depth %zu decode %d tokens %.2f tok/s (CPU lane %.1f ms/token, router wait %.1f ms/token)\n",
+                     depth, made - 1, (made - 1) / std::max(1e-9, tg_ms / 1000.0), E.t_cpu / std::max(1, made - 1),
+                     E.t_wait / std::max(1, made - 1));
     }
-    std::printf("\n");
-    const double tg_ms = ms(t_tg, now());
-    if (bench || true)
-        std::fprintf(stderr, "strata-hy4: prompt %zu tokens %.1f tok/s | decode %d tokens %.2f tok/s (CPU lane %.1f ms/token, router wait %.1f ms/token)\n",
-                     prompt.size(), prompt.size() / (pp_ms / 1000.0), made - 1, (made - 1) / std::max(1e-9, tg_ms / 1000.0),
-                     E.t_cpu / std::max(1, made - 1), E.t_wait / std::max(1, made - 1));
+    (void) bench;
     return 0;
 }
