@@ -264,17 +264,6 @@ static std::vector<float> vec(const Tensor& x) {   // a small F32 / BF16 tensor 
 // y[r] = W[r] . x for r in [0, rows): x converted once to the weight's vec_dot_type
 static void matvec(Pool& P, const Mat& m, const float* x, float* y) {
     const auto* tc = ggml_get_type_traits_cpu((ggml_type) m.type);
-    if (m.type == GGML_TYPE_F32) {
-        P.parallel_for(m.rows, [&](int64_t a, int64_t b) {
-            for (int64_t r = a; r < b; ++r) {
-                const float* w = (const float*) (m.w + (size_t) r * m.rb);
-                double s = 0;
-                for (int64_t i = 0; i < m.cols; ++i) s += (double) w[i] * x[i];
-                y[r] = (float) s;
-            }
-        });
-        return;
-    }
     const ggml_type vt = tc->vec_dot_type;
     std::vector<uint8_t> xq(ggml_row_size(vt, m.cols));
     if (vt == GGML_TYPE_F32) std::memcpy(xq.data(), x, (size_t) m.cols * 4);
@@ -285,6 +274,17 @@ static void matvec(Pool& P, const Mat& m, const float* x, float* y) {
     P.parallel_for(m.rows, [&](int64_t a, int64_t b) {
         for (int64_t r = a; r < b; ++r) tc->vec_dot((int) m.cols, y + r, 0, m.w + (size_t) r * m.rb, 0, xq.data(), 0, 1);
     });
+}
+
+// the same product on the calling thread (inside a parallel region: one head's small matrices)
+static void matvec1(const Mat& m, const float* x, float* y) {
+    const auto* tc = ggml_get_type_traits_cpu((ggml_type) m.type);
+    const ggml_type vt = tc->vec_dot_type;
+    thread_local std::vector<uint8_t> xq;
+    xq.resize(ggml_row_size(vt, m.cols));
+    if (vt == GGML_TYPE_F32) std::memcpy(xq.data(), x, (size_t) m.cols * 4);
+    else ggml_get_type_traits_cpu(vt)->from_float(x, xq.data(), m.cols);
+    for (int64_t r = 0; r < m.rows; ++r) tc->vec_dot((int) m.cols, y + r, 0, m.w + (size_t) r * m.rb, 0, xq.data(), 0, 1);
 }
 
 static void rms_norm(float* x, int n, float eps, const float* w = nullptr) {
@@ -357,6 +357,10 @@ struct Model {
     const Tensor* eg_table = nullptr;
     std::vector<int32_t> toks;   // consumed
     bool dump = false;
+    bool dump_vals = std::getenv("HY4_DUMP_VALS") != nullptr;
+    // the K cache and the attention's Q in F16 (llama.cpp's default cache type; its CPU flash attention converts Q
+    // to the cache's type); HY4_KV_F32=1 keeps both in F32
+    bool kv_f16 = !(std::getenv("HY4_KV_F32") != nullptr && std::atoi(std::getenv("HY4_KV_F32")) != 0);
 
     void load(const std::string& dir) {
         pk.load(dir);
@@ -480,7 +484,15 @@ struct Model {
     }
 
     void dumps(const char* nm, int il, const float* x, size_t n) const {
-        if (dump) std::printf("SUM %s-%d %.6f\n", nm, il, sum(x, n));
+        if (!dump) return;
+        std::printf("SUM %s-%d %.6f\n", nm, il, sum(x, n));
+        if (dump_vals && n % 3072 != 0 && n >= 6)   // (one row: the whole tensor's first and last three)
+            std::printf("VALS %s-%d 0 %.4f %.4f %.4f %.4f %.4f %.4f\n", nm, il, x[0], x[1], x[2], x[n - 3], x[n - 2], x[n - 1]);
+        if (dump_vals && n % 3072 == 0 && n >= 6)   // eval-callback's view: each 3072-row's first and last three
+            for (size_t r = 0; r < n / 3072; ++r) {
+                const float* v = x + r * 3072;
+                std::printf("VALS %s-%d %zu %.4f %.4f %.4f %.4f %.4f %.4f\n", nm, il, r, v[0], v[1], v[2], v[3069], v[3070], v[3071]);
+            }
     }
 
     // ---- Engram: the n-gram rows of module e for the token at position p (toks has it at [p])
@@ -569,6 +581,8 @@ struct Model {
         matvec(P, l.kv_a, x.data(), kv.data());
         rms_norm(kv.data(), kvr, eps, l.kv_a_norm.data());
         rope(kv.data() + kvr, rd, p, base);
+        if (kv_f16)   // (the cache rounded as llama.cpp's F16 K cache holds it)
+            for (auto& v : kv) v = ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
         std::memcpy(l.kv.data() + (size_t) p * KD, kv.data(), (size_t) KD * 4);
         const int64_t k0 = l.swa ? std::max<int64_t>(0, p - win + 1) : 0, nk = p - k0 + 1;
         const float ks = 1.0f / std::sqrt((float) qkd);
@@ -578,19 +592,12 @@ struct Model {
             for (int64_t h = a; h < b; ++h) {
                 float* qh = q.data() + (size_t) h * qkd;
                 rope(qh + nope, rd, p, base);
-                // absorb: qa[j] = wk_b[h][j] . q_nope (wk_b [512][192])
-                const Mat& wk = l.wkb[(size_t) h];
-                {
-                    std::vector<float> row((size_t) nope);
-                    const auto* tr = ggml_get_type_traits((ggml_type) wk.type);
-                    for (int j = 0; j < kvr; ++j) {
-                        tr->to_float(wk.w + (size_t) j * wk.rb, row.data(), nope);
-                        double s = 0;
-                        for (int i = 0; i < nope; ++i) s += (double) row[(size_t) i] * qh[i];
-                        qa[(size_t) j] = (float) s;
-                    }
-                }
+                // absorb: qa[j] = wk_b[h][j] . q_nope (wk_b [512][192]; ggml's dot, the activation in the weight's
+                // vec_dot_type, as llama.cpp's mul_mat)
+                matvec1(l.wkb[(size_t) h], qh, qa.data());
                 std::memcpy(qa.data() + kvr, qh + nope, (size_t) rd * 4);
+                if (kv_f16)
+                    for (auto& v : qa) v = ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
                 float mx = l.sinks[(size_t) h];
                 for (int64_t t = 0; t < nk; ++t) {
                     const float* kr = l.kv.data() + (size_t) (k0 + t) * KD;
@@ -611,15 +618,7 @@ struct Model {
                     for (int i = 0; i < kvr; ++i) att[(size_t) i] += w * kr[i];
                 }
                 // expand: o[h][c] = wv_b[h][c] . att (wv_b [256][512])
-                const Mat& wv = l.wvb[(size_t) h];
-                std::vector<float> row((size_t) kvr);
-                const auto* tr = ggml_get_type_traits((ggml_type) wv.type);
-                for (int c = 0; c < vd; ++c) {
-                    tr->to_float(wv.w + (size_t) c * wv.rb, row.data(), kvr);
-                    double s = 0;
-                    for (int i = 0; i < kvr; ++i) s += (double) row[(size_t) i] * att[(size_t) i];
-                    o[(size_t) h * vd + c] = (float) s;
-                }
+                matvec1(l.wvb[(size_t) h], att.data(), o.data() + (size_t) h * vd);
             }
         });
         dumps("attn_kqv", il, o.data(), o.size());
@@ -664,7 +663,9 @@ struct Model {
         ws = std::max(ws, 6.103515625e-5f);
         for (auto& v : w) v = v / ws * scale;
         if (dump) {
-            std::printf("TOPK %d", il);
+            float next = -1e30f;   // the best score left out (rank kexp + 1)
+            for (auto it = idx.begin() + kexp; it != idx.end(); ++it) next = std::max(next, sel[(size_t) *it]);
+            std::printf("TOPK %d margin %.3e", il, sel[(size_t) idx[(size_t) kexp - 1]] - next);
             for (int k = 0; k < kexp; ++k) std::printf(" %d:%.4f", idx[(size_t) k], w[(size_t) k]);
             std::printf("\n");
         }
@@ -741,6 +742,16 @@ struct Model {
         logits.resize((size_t) vocab);
         matvec(P, out, cur.data(), logits.data());
         dumps("result_output", -1, logits.data(), logits.size());
+        if (dump) {
+            const size_t V = logits.size();
+            std::printf("LOGITS %.4f %.4f %.4f ... %.4f %.4f %.4f | top", logits[0], logits[1], logits[2], logits[V - 3],
+                        logits[V - 2], logits[V - 1]);
+            std::vector<int> ix(V);
+            for (size_t i = 0; i < V; ++i) ix[i] = (int) i;
+            std::partial_sort(ix.begin(), ix.begin() + 5, ix.end(), [&](int a, int b) { return logits[(size_t) a] > logits[(size_t) b]; });
+            for (int k = 0; k < 5; ++k) std::printf(" %d:%.3f", ix[(size_t) k], logits[(size_t) ix[(size_t) k]]);
+            std::printf("\n");
+        }
     }
 };
 
@@ -750,6 +761,7 @@ int main(int argc, char** argv) {
     std::string pack, ids;
     int n = 16, threads = (int) std::thread::hardware_concurrency(), ctx = 2048, stop_after = -1;
     bool dump = false;
+    int teacher = -1;   // --teacher K: feed every id; from position K-1 on print the argmax against the next given id
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) hy4::die(a + " needs a value"); return argv[++i]; };
@@ -759,6 +771,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::stoi(next());
         else if (a == "--ctx") ctx = std::stoi(next());
         else if (a == "--dump-sums") dump = true;
+        else if (a == "--teacher") teacher = std::stoi(next());
         else if (a == "--stop-after-layer") stop_after = std::stoi(next());
         else hy4::die("unknown option " + a);
     }
@@ -779,6 +792,22 @@ int main(int argc, char** argv) {
             if (!w.empty()) prompt.push_back(std::stoi(w));
     }
     std::vector<float> lg;
+    if (teacher > 0) {   // teacher-forced: agreement of the argmax with the given continuation
+        int agree = 0, total = 0;
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            m.step(P, prompt[i], lg);
+            if ((int) i + 1 < teacher || i + 1 >= prompt.size()) continue;
+            const int want = prompt[i + 1];
+            const int best = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+            ++total;
+            agree += best == want;
+            std::printf("TF %zu want %d (%.3f) argmax %d (%.3f)%s\n", i, want, lg[(size_t) want], best, lg[(size_t) best],
+                        best == want ? "" : "  <-- differs");
+            std::fflush(stdout);
+        }
+        std::printf("TF agreement %d / %d\n", agree, total);
+        return 0;
+    }
     for (size_t i = 0; i < prompt.size(); ++i) {
         m.step(P, prompt[i], lg, stop_after);
         if (stop_after >= 0) {
