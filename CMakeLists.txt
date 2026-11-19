@@ -2954,3 +2954,11 @@ option(STRATA_BUILD_SPLIT "Build strata-split: sFNX's split-every-layer engine, 
 if(STRATA_BUILD_SPLIT)
   add_subdirectory(src/split)
 endif()
+
+# ---- Tencent Hy4-flash (hy_v4_flash) on the dsv41 engine: the CPU reference forward (src/dsv41/hy4/), its own
+# executable while the port is brought up.  OFF by default: no existing target changes (the DeepSeek engine is untouched).
+option(STRATA_BUILD_HY4 "Build the Hy4-flash reference engine (strata-hy4-ref)" OFF)
+if(STRATA_BUILD_HY4)
+  add_executable(strata-hy4-ref src/dsv41/hy4/hy4_ref.cpp)
+  target_link_libraries(strata-hy4-ref PRIVATE strata_kernels_cpu Threads::Threads)
+endif()
