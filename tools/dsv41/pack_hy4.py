@@ -33,6 +33,7 @@ ARCH = "hy_v4_flash"
 # GGUFs - shard 2 is exactly 660,006,416 x 96 bytes); pack_gguf.py's 43 -> MXFP8 is the DeepSeek GGUFs' meaning
 TYPES = dict(_DS_TYPES)
 TYPES[43] = ("F8E4M3", 1, 1)
+TYPES[2] = ("Q4_0", 32, 18)   # AtomicChat's Engram table (its own shard: 660M rows of 96, 3 blocks a row)
 
 
 def shards(model: pathlib.Path, explicit: list[str] | None) -> list[pathlib.Path]:

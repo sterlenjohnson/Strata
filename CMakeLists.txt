@@ -2961,4 +2961,8 @@ option(STRATA_BUILD_HY4 "Build the Hy4-flash reference engine (strata-hy4-ref)" 
 if(STRATA_BUILD_HY4)
   add_executable(strata-hy4-ref src/dsv41/hy4/hy4_ref.cpp)
   target_link_libraries(strata-hy4-ref PRIVATE strata_kernels_cpu Threads::Threads)
+  if(STRATA_ENABLE_CUDA)   # the GPU engine: dense, attention, Engram arithmetic on the card; routed experts on the CPU lane
+    add_executable(strata-hy4 src/dsv41/hy4/hy4_gpu.cu)
+    target_link_libraries(strata-hy4 PRIVATE strata_kernels_cpu ${_strata_gpu_runtime_target} Threads::Threads)
+  endif()
 endif()
