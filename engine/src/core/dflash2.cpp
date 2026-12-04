@@ -229,6 +229,10 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             total = std::max(total, t.off + t.bytes);
         }
     }
+    if (const char* e = std::getenv("STRATA_DF2_TAPS"); e != nullptr && *e) {   // experiment: tap layers other than the pack header's (comma list)
+        taps_.clear();
+        for (const char* q = e; *q;) { taps_.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q == ',') ++q; }
+    }
     // Flash-Next (2560 / 32 / 8) and any shape the kernels tile: head_dim 128, rank 256, hidden and inter a multiple of 512 (the Q8 GEMM's reduction step), heads in groups of 4 query
     // heads that share a K/V head or a pair of groups that share one (Qwen4: 16 heads, 2 K/V heads).  The Flash-Next shape takes exactly the old path.
     if (tensors_.empty() || HD_ != 128 || rank_ != 256 || N_ % 512 != 0 || N_ > 3072 || I_ % 512 != 0 || NH_ % 4 != 0 || NH_ / 4 > 8 || NKV_ < 1 || (NH_ / 4) % NKV_ != 0 || L_ > 8 || window_ + 16 > kRing) {
