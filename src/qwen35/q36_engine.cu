@@ -1408,6 +1408,20 @@ struct Engine {
     }
     int stream_pos = 0;
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
+    // --pcie-frac F: of a hybrid batch's experts without a slot, the fraction F (of the distinct experts, at most pcie_slots)
+    // is copied over PCIe from the pinned arena into a staging area and run on the GPU while the CPU pool runs the rest
+    // (the pool's i-quant rows run at ~2 GB/s a thread, the link at ~13 GB/s: both sources at once)
+    double pcie_frac = 0.0;
+    int pcie_slots = 0;
+    size_t pstride = 0;
+    uint8_t* pstage = nullptr;
+    unsigned long long *pg_ptr = nullptr, *hpg_ptr = nullptr;
+    int32_t *pg_start = nullptr, *pg_n = nullptr, *pe_dst = nullptr, *pe_tok = nullptr;
+    int32_t *hpg_start = nullptr, *hpg_n = nullptr, *hpe_dst = nullptr, *hpe_tok = nullptr;
+    cudaStream_t pst = nullptr;
+    cudaEvent_t ev_pcopy = nullptr, ev_pfree = nullptr;
+    long long hy_pcie = 0;
+    double hy_pcie_ms = 0, hy_pool_ms = 0;   // host time enqueueing the PCIe part / inside the pool
     double hy_cpu_ms = 0;
     // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
     // drafts never move the slots; the slots follow the counts at every kRebalanceEvery-th position exactly (a
@@ -2439,13 +2453,64 @@ struct Engine {
             if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
             row_ids[li].assign(h_ids, h_ids + n_ent);
         }
+        // --pcie-frac: the distinct slot-less experts of this batch, the first round(F x n) of them (most entries first) over PCIe
+        std::vector<int> pex;                       // experts sent over PCIe, in staging order
+        std::map<int, int> pslot;                   // expert -> staging slot
+        if (pcie_slots > 0 && pcie_frac > 0.0) {
+            std::map<int, int> cnt;
+            for (int e = 0; e < n_ent; ++e)
+                if (H.slot_of[(size_t) h_ids[e]] < 0) ++cnt[h_ids[e]];
+            std::vector<std::pair<int, int>> v(cnt.begin(), cnt.end());
+            std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            const int k = std::min<int>(pcie_slots, (int) std::lround(pcie_frac * (double) v.size()));
+            for (int i = 0; i < k; ++i) {
+                pslot[v[(size_t) i].first] = i;
+                pex.push_back(v[(size_t) i].first);
+            }
+        }
+        const auto tp = Clock::now();
+        if (!pex.empty()) {   // copies on the side stream (after the last reader of the staging area), then the GPU's product
+            CK(cudaStreamWaitEvent(pst, ev_pfree, 0));
+            for (size_t i = 0; i < pex.size(); ++i)
+                CK(cudaMemcpyAsync(pstage + i * pstride, L.hblobs + (size_t) pex[i] * L.stride, L.L.bytes, cudaMemcpyHostToDevice, pst));
+            CK(cudaEventRecord(ev_pcopy, pst));
+            // the groups: one per staged expert (ascending staging slot), its entries in entry order
+            std::vector<std::vector<int>> ents(pex.size());
+            for (int e = 0; e < n_ent; ++e) {
+                auto it = pslot.find(h_ids[e]);
+                if (it != pslot.end() && H.slot_of[(size_t) h_ids[e]] < 0) ents[(size_t) it->second].push_back(e);
+            }
+            int pos = 0;
+            for (size_t g2 = 0; g2 < pex.size(); ++g2) {
+                hpg_ptr[g2] = (unsigned long long) (pstage + g2 * pstride);
+                hpg_start[g2] = pos;
+                for (int e : ents[g2]) {
+                    hpe_dst[pos] = e;
+                    hpe_tok[pos] = e / Kp;
+                    ++pos;
+                }
+            }
+            hpg_start[pex.size()] = pos;
+            hpg_n[0] = (int) pex.size();
+            CK(cudaMemcpyAsync(pg_ptr, hpg_ptr, (pex.size() + 1) * 8, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pg_start, hpg_start, (pex.size() + 1) * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pg_n, hpg_n, 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pe_dst, hpe_dst, (size_t) pos * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(pe_tok, hpe_tok, (size_t) pos * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaStreamWaitEvent(st, ev_pcopy, 0));
+            K::native_expert_grouped(L.L, pg_ptr, pg_start, pg_n, pe_dst, pe_tok, (int64_t) pex.size(), (int64_t) pos, xq, escr,
+                                     eparts, st, (int64_t) pex.size());
+            CK(cudaEventRecord(ev_pfree, st));
+            hy_pcie += pos;
+        }
+        hy_pcie_ms += ms_since(tp);
         for (int e = 0; e < n_ent; ++e) {
             const int x = h_ids[e];
             if (!defer) {
                 H.score[(size_t) x] += 1.0;
                 H.total[(size_t) x] += 1.0;
             }
-            h_miss[e] = H.slot_of[(size_t) x] < 0;
+            h_miss[e] = H.slot_of[(size_t) x] < 0 && !pslot.count(x);   // a staged expert's rows come from the GPU too
             if (!h_miss[e]) continue;
             ++n_miss;
             const int t = e / Kp;
@@ -2467,8 +2532,15 @@ struct Engine {
         }
         hy_cpu += n_miss;
         hy_gpu += n_ent - n_miss;
-        if (n_miss == 0) return;
+        if (n_miss == 0) {
+            if (!pex.empty()) {   // nothing for the pool: the merge's flags still have to say so
+                CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+            }
+            return;
+        }
+        const auto tq = Clock::now();
         pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
+        hy_pool_ms += ms_since(tq);
         hy_cpu_ms += ms_since(t0);
         CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
@@ -3002,6 +3074,8 @@ bool load_profile(const std::string& path, size_t states, int64_t ne, std::strin
     uint32_t ver = 0, ns = 0, nx = 0;
     bool ok = std::fread(mg, 1, 4, f) == 4 && std::memcmp(mg, "Q36P", 4) == 0 && std::fread(&ver, 4, 1, f) == 1 && ver == 1 &&
               std::fread(&ns, 4, 1, f) == 1 && std::fread(&nx, 4, 1, f) == 1;
+    // a profile saved without the MTP block (--no-mtp-block) fits a run with it: the block's slots start unprofiled
+    if (ok && ns + 1 == states && nx == (uint32_t) ne) states = ns;
     if (ok && (ns != states || nx != (uint32_t) ne)) {
         err = "--expert-profile " + path + ": made for " + std::to_string(ns) + " layers x " + std::to_string(nx) +
               " experts, this model has " + std::to_string(states) + " x " + std::to_string(ne);
@@ -3136,6 +3210,33 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                      "on its slots + the CPU pool\n", (double) (m.mtp.stride * (size_t) ne) / (1 << 30), (double) max_layer / (1 << 30));
     size_t slot_bytes = budget2 > staging ? budget2 - staging : 0;
     if (slot_bytes + staging + ((size_t) 256 << 20) > fr) slot_bytes = fr > staging + ((size_t) 512 << 20) ? fr - staging - ((size_t) 512 << 20) : 0;
+    // --pcie-frac: the PCIe staging area (pcie_slots experts of the largest stride) comes out of the slots' room
+    if (E.pcie_frac > 0.0 && E.pcie_slots > 0) {
+        size_t ms = 0;
+        for (Layer* L : all) ms = std::max(ms, L->stride);
+        E.pstride = (ms + 255) / 256 * 256;
+        const size_t pb = E.pstride * (size_t) E.pcie_slots + kMmqTail;
+        slot_bytes = slot_bytes > pb ? slot_bytes - pb : 0;
+        CK(cudaMalloc(&E.pstage, pb));
+        CK(cudaMemset(E.pstage, 0, pb));
+        const size_t ne_max = (size_t) E.tmax * (size_t) m.top_k;
+        CK(cudaMalloc(&E.pg_ptr, (size_t) (E.pcie_slots + 1) * 8));
+        CK(cudaMalloc(&E.pg_start, (size_t) (E.pcie_slots + 1) * 4));
+        CK(cudaMalloc(&E.pg_n, 4));
+        CK(cudaMalloc(&E.pe_dst, ne_max * 4));
+        CK(cudaMalloc(&E.pe_tok, ne_max * 4));
+        CK(cudaHostAlloc((void**) &E.hpg_ptr, (size_t) (E.pcie_slots + 1) * 8, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.hpg_start, (size_t) (E.pcie_slots + 1) * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.hpg_n, 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.hpe_dst, ne_max * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**) &E.hpe_tok, ne_max * 4, cudaHostAllocDefault));
+        CK(cudaStreamCreateWithFlags(&E.pst, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&E.ev_pcopy, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&E.ev_pfree, cudaEventDisableTiming));
+        CK(cudaEventRecord(E.ev_pfree, E.st));
+        std::fprintf(stderr, "strata-q36: PCIe-assisted experts: %.0f%% of a batch's slot-less experts (at most %d) over PCIe, "
+                     "%.0f MiB staging\n", E.pcie_frac * 100.0, E.pcie_slots, (double) pb / (1 << 20));
+    }
     // --expert-slots: that many per layer (tests: the same split with and without the MTP block)
     int S = slots > 0 ? (int) std::min<int64_t>(ne, slots) : (int) std::min<size_t>((size_t) ne, slot_bytes / per_slot);
     if (mtp_only) {   // the main layers all, the MTP block what is left
@@ -4030,6 +4131,8 @@ int strata::qwen35::run(int argc, char** argv) {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1, kv_mode = kKvF32;
     std::string profile_load, profile_save, tokens_file;
+    double pcie_frac = 0.0;
+    int pcie_slots = 16;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -4067,6 +4170,8 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is strata-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
         else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
+        else if (a == "--pcie-frac") pcie_frac = std::atof(next().c_str());   // slot-less experts over PCIe to the GPU
+        else if (a == "--pcie-slots") pcie_slots = std::atoi(next().c_str());   // ... at most this many per batch (16)
         else if (a == "--expert-profile") profile_load = next();        // the hybrid slots start from a saved profile
         else if (a == "--expert-profile-save") profile_save = next();   // the routing counts of this run, written at the end
         else if (a == "--tokens-file") tokens_file = next();            // one prompt (ids) per line, each from a fresh state
@@ -4135,6 +4240,8 @@ int strata::qwen35::run(int argc, char** argv) {
     Engine E;
     E.use_graph = graph;
     E.kv_mode = kv_mode;
+    E.pcie_frac = std::max(0.0, std::min(1.0, pcie_frac));
+    E.pcie_slots = std::max(0, std::min(256, pcie_slots));
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -4205,9 +4312,10 @@ int strata::qwen35::run(int argc, char** argv) {
                     std::fprintf(stderr, "strata-q36 VERIFY   %s: %lld mismatches\n", kv.first.c_str(), kv.second);
             if (!E.m->hybrid) return;
             const long long n = E.hy_cpu + E.hy_gpu;
-            std::fprintf(stderr, "strata-q36: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
-                         "CPU pool in %.0f ms, %lld slot replacements\n", E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0,
-                         E.hy_cpu, E.hy_cpu_ms, E.hy_swaps);
+            std::fprintf(stderr, "strata-q36: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%; %lld of them "
+                         "staged over PCIe), %lld on the CPU pool in %.0f ms (pool %.0f ms, PCIe enqueue %.0f ms), %lld slot replacements\n",
+                         E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0, E.hy_pcie, E.hy_cpu, E.hy_cpu_ms, E.hy_pool_ms, E.hy_pcie_ms,
+                         E.hy_swaps);
         }
     } report{E, profile_save};
     E.reset();
