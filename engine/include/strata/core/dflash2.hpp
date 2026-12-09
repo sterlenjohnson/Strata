@@ -202,6 +202,7 @@ private:
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
+    bool q2_ = false;   // the pack's matrices are Q2_0 (tools/dflash2_pack.py --q2_0)
     static constexpr int kMaxLayers = 8;
     int conv_stride() const { return 4 * (N_ / group_); }  // two convolutions of two taps each
     // DF2P v1 Flash-Next defaults; cfg records override these before allocation.

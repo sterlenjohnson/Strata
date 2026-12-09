@@ -1119,6 +1119,38 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
     df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
 }
 
+// ---- Strata Q2_0 variant (opt-in drafter pack, dtype "q2_0"; 18-byte blocks of 64 values in block order, the loader
+// does not tile them): one warp a row, lanes take elements lane and lane+32 of each 64-block; the activations keep
+// the per-32 int8 codes/scales, so each half-block pairs with its own xd. The reduction/store is
+// df2_reduce_store_cols<1>'s, so the arithmetic is the scalar reference's.
+__global__ void __launch_bounds__(128) gemm2_kernel(Df2Segs segs, const int8_t* xq_, const float* xd_, int n_in, int ncols) {
+    const int8_t* DF2_PDL_RESTRICT xq = xq_;
+    const float* DF2_PDL_RESTRICT xd = xd_;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_g = blockIdx.x * 4 + warp;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0 = row_g - sg.row0;
+    if (row0 >= sg.n_out) { pdl_trigger(); return; }
+    const int nb64 = n_in / 64, nb = n_in / 32;
+    const uint8_t* __restrict__ blk = reinterpret_cast<const uint8_t*>(sg.q) + (size_t) row0 * nb64 * 18;
+    float acc[1][8];
+    for (int c = 0; c < 8; ++c) acc[0][c] = 0.0f;
+    if (kDf2PdlPrefetch) pdl_wait();
+    for (int b = 0; b < nb64; ++b) {
+        const uint8_t* __restrict__ bl = blk + (size_t) b * 18;
+        const float d = __half2float(reinterpret_cast<const __half*>(bl)[0]);
+        const int c0 = (int) ((bl[2 + (lane >> 2)] >> ((lane & 3) * 2)) & 3) - 1;
+        const int c1 = (int) ((bl[2 + 8 + (lane >> 2)] >> ((lane & 3) * 2)) & 3) - 1;
+        const int j0 = b * 64 + lane, j1 = j0 + 32;
+        for (int c = 0; c < ncols; ++c) {
+            acc[0][c] = fmaf(d * xd[(size_t) c * nb + (j0 >> 5)], (float) (c0 * (int) xq[(size_t) c * n_in + j0]), acc[0][c]);
+            acc[0][c] = fmaf(d * xd[(size_t) c * nb + (j1 >> 5)], (float) (c1 * (int) xq[(size_t) c * n_in + j1]), acc[0][c]);
+        }
+    }
+    pdl_trigger();
+    df2_reduce_store_cols<1>(acc, lane, ncols, sg, row0);
+}
+
 // Clean-room MIT sm_80+ INT8 Tensor Core DFlash2 GEMM (Ampere RTX 3090 + Blackwell RTX 5090 / PRO 5000).
 // Uses PTX mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 matching DFlash2's exact ncols <= 8 shape:
 // each 128-thread CTA owns 16 output rows (two 8-row tiled groups), stages the 512-K activation step in smem (4.5 KB),
@@ -2195,9 +2227,9 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     int rows = 0;
     for (int i = 0; i < n; ++i) {
         if (mats[i].n_out % 16 != 0) throw std::invalid_argument("df2_gemm: n_out must be a multiple of 16");
-        if (mats[i].q4 != mats[0].q4) throw std::invalid_argument("df2_gemm: one launch, one weight format");
+        if (mats[i].q4 != mats[0].q4 || mats[i].q2 != mats[0].q2) throw std::invalid_argument("df2_gemm: one launch, one weight format");
         const int8_t* q = static_cast<const int8_t*>(mats[i].w);
-        segs.s[i] = Df2Seg{q, reinterpret_cast<const __half*>(q + (size_t) mats[i].n_out * n_in / (mats[i].q4 ? 2 : 1)), mats[i].y, mats[i].n_out, rows};
+        segs.s[i] = Df2Seg{q, mats[i].q2 ? nullptr : reinterpret_cast<const __half*>(q + (size_t) mats[i].n_out * n_in / (mats[i].q4 ? 2 : 1)), mats[i].y, mats[i].n_out, rows};
         rows += mats[i].n_out;
     }
     segs.n = n;
@@ -2206,7 +2238,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     if (ncols > 8) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         int dev = 0;
-        if (g_gemm_variant == 0 && (rows & 15) == 0 && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
+        if (g_gemm_variant == 0 && !mats[0].q2 && (rows & 15) == 0 && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
             const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
             if (mats[0].q4) {
                 gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
@@ -2228,6 +2260,11 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             }
             df2_gemm(sub, n, xqp + (size_t) c0 * (size_t) n_in, xd + (size_t) c0 * (size_t) nb, n_in, nc, stream, prefer_tc);
         }
+        return;
+    }
+    if (mats[0].q2) {   // Strata Q2_0 rows in block order: the scalar gemm2_kernel (no tiled plane, no TC path)
+        launch_pdl(gemm2_kernel, dim3((unsigned) (rows / 4)), dim3(128), 0, st, segs, xqp, xd, n_in, ncols);
+        check("gemm2");
         return;
     }
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)

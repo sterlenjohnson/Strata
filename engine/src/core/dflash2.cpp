@@ -268,7 +268,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     try {
         auto matrix = [&](const std::string& name, int rows, int cols) {
             const Tensor& t = find(name);
-            if ((t.dtype != "q8_0" && t.dtype != "q4_0") || t.rows != rows || t.cols != cols)
+            if ((t.dtype != "q8_0" && t.dtype != "q4_0" && t.dtype != "q2_0") || t.rows != rows || t.cols != cols)
                 throw std::runtime_error("dflash2: unexpected matrix shape or type for " + name);
         };
         auto vector = [&](const std::string& name, int elements) {
@@ -277,12 +277,12 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
                 throw std::runtime_error("dflash2: unexpected float tensor shape or type for " + name);
         };
         for (const Tensor& t : tensors_) {
-            const bool quant = t.dtype == "q4_0" || t.dtype == "q8_0";
+            const bool quant = t.dtype == "q4_0" || t.dtype == "q8_0" || t.dtype == "q2_0";
             const uint64_t ne = (uint64_t) t.rows * t.cols;
             const bool book = t.name.find("_codebook") != std::string::npos;
             if ((quant && !book && (t.cols % 512 || t.rows % 16)) ||
                 (quant && t.cols % 32) ||
-                t.bytes != (quant ? ne / 32 * (t.dtype == "q4_0" ? 18 : 34) : ne * (t.dtype == "bf16" ? 2 : 4)))
+                t.bytes != (quant ? (t.dtype == "q4_0" ? ne / 32 * 18 : t.dtype == "q2_0" ? ne / 64 * 18 : ne / 32 * 34) : ne * (t.dtype == "bf16" ? 2 : 4)))
                 throw std::runtime_error("dflash2: invalid storage size or tile shape for " + t.name);
         }
         matrix("fc.weight", N_, (int) taps_.size() * N_);
@@ -337,6 +337,12 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
         } else if (t.dtype == "q4_0" && t.name.find("_codebook") != std::string::npos) {   // the selector's Q4_0 rows stay in block order (read row by row)
             if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
+        } else if (t.dtype == "q2_0") {   // Strata Q2_0 blocks stay in block order (gemm2_kernel reads them raw)
+            if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: weight upload failed";
+                return false;
+            }
+            q2_ = true;
         } else if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, nullptr);
@@ -570,7 +576,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q2_ ? "Q2_0" : q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
@@ -584,7 +590,7 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
     auto o = outs.begin();
     for (const char* name : names) {
         const Tensor& t = find(name);
-        mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, (int) t.rows, t.dtype == "q4_0"};
+        mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, (int) t.rows, t.dtype == "q4_0", t.dtype == "q2_0"};
         if (n == 0) n_in = (int) t.cols;
         ++n;
     }
@@ -823,7 +829,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     const OnDevice on_device(device_);
     N_ = parent.N_; L_ = parent.L_; NH_ = parent.NH_; NKV_ = parent.NKV_; HD_ = parent.HD_; I_ = parent.I_; window_ = parent.window_;
     group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
-    taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
+    taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; q2_ = parent.q2_; tensors_ = parent.tensors_;
     blob_ = parent.blob_; blob_shared_ = true;
     return make_streams(err) && alloc(err);
 }

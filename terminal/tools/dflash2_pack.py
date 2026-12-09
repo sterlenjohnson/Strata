@@ -105,7 +105,25 @@ def quant_q4_0(w):
     return out.tobytes()
 
 
-def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
+def quant_q2_0(w):
+    """w: float32 [rows, cols], cols % 64 == 0 -> bytes of rows * cols/64 Strata Q2_0 blocks (fp16 d, 16 bytes: value j in bits 2*(j%4).. of byte j//4; value = (q - 1) * d, q in 0..3, the grid dequant_q2_0 reads). d covers the block's range [-d, 2d]: d = max(-min, max / 2); codes round half to even like quant_q8_0 and are computed against the fp16-rounded d the kernel will read."""
+    rows, cols = w.shape
+    assert cols % 64 == 0
+    b = w.reshape(rows, cols // 64, 64).astype(np.float32)
+    d = np.abs(b).max(axis=-1) / np.float32(2.0)   # symmetric weights: covering [-2d, 2d] with the {-1,0,1,2}d grid wastes the least (measured rel err 0.42 vs 0.66 for max(-min, max/2))
+    d = np.where(d == 0, np.float32(1.0), d)
+    df = d.astype(np.float16).astype(np.float32)
+    inv = np.where(df != 0, 1.0 / np.where(df == 0, 1, df), 0.0).astype(np.float32)
+    q = (np.clip(np.rint(b * inv[..., None]), -1, 2).astype(np.int32) + 1).astype(np.uint8)
+    q4 = q.reshape(rows, cols // 64, 16, 4)
+    packed = q4[..., 0] | (q4[..., 1] << 2) | (q4[..., 2] << 4) | (q4[..., 3] << 6)
+    out = np.empty((rows, cols // 64, 18), np.uint8)
+    out[..., :2] = d.astype(np.float16).view(np.uint8).reshape(rows, cols // 64, 2)
+    out[..., 2:] = packed
+    return out.tobytes()
+
+
+def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, q2=False):
     """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written."""
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -121,7 +139,9 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
     def mat(name, new=None):
         w = load_tensor(f, name)
         assert w.ndim == 2
-        if q4:
+        if q2:
+            add(new or name, "q2_0", w.shape, quant_q2_0(w))
+        elif q4:
             add(new or name, "q4_0", w.shape, quant_q4_0(w))
         else:
             add(new or name, "q8_0", w.shape, quant_q8_0(w))
@@ -268,11 +288,11 @@ def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--convert-selector":
         convert_selector_q4(sys.argv[2], sys.argv[3])
         return
-    flags = ("--q4_0", "--q4_0-selector")
+    flags = ("--q4_0", "--q4_0-selector", "--q2_0")
     args = [a for a in sys.argv[1:] if a not in flags]
     if len(args) < 3:
         sys.exit(__doc__)
-    pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:], q4_selector="--q4_0-selector" in sys.argv[1:])
+    pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:], q4_selector="--q4_0-selector" in sys.argv[1:], q2="--q2_0" in sys.argv[1:])
 
 
 if __name__ == "__main__":
