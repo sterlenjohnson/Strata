@@ -6065,7 +6065,8 @@ int main(int argc, char** argv) {
         // kernels).  This refusal is the canonical Q2_0 pack's, reached when the --pack folder has no
         // native_experts.txt - a hand-written config pointing --pack at the wrong folder reads as "this CPU is too
         // old".  Say so before the refusal, and where the file is when it sits one level down (a pack/ subfolder).
-        if (!strata::kernels::cpu::cpu_features().usable()) {
+        if (!strata::kernels::cpu::cpu_features().usable() &&
+            std::getenv("STRATA_ALLOW_AVX2_CANONICAL") == nullptr) {
             std::error_code ec;
             const std::filesystem::path pk(o.pack);
             std::fprintf(stderr, "strata generate: %s has no native_experts.txt, so it is read as the canonical Q2_0 "

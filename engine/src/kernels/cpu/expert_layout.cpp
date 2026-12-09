@@ -451,6 +451,16 @@ CpuFeatures cpu_features() {
 void cpu_require_expert_support() {
     const CpuFeatures f = cpu_features();
     if (f.usable()) return;
+    // Local opt-in (4060 Ti / Ryzen 3700X host, Dec 2026): the canonical pack's CPU rows dispatch through
+    // q2_rows_any / act_quant_any, which have AVX2 rungs; let an operator who knows the speed cost ask for them
+    // instead of refusing to start. Default behavior (no env) is unchanged.
+    if (cpu_avx2_ok() && std::getenv("STRATA_ALLOW_AVX2_CANONICAL") != nullptr) {
+        std::fprintf(stderr,
+                     "strata: canonical Q2_0 pack on an AVX2-only CPU (%s): CPU expert rows take the AVX2 kernels "
+                     "(slower than AVX-512); STRATA_ALLOW_AVX2_CANONICAL is set.\n",
+                     f.reason());
+        return;
+    }
     std::fprintf(stderr,
                  "strata: this CPU cannot run the expert kernel: %s.\n"
                  "        The pack in --pack is the AVX-512 Q2_0 pack (its folder has no native_experts.txt): its CPU kernel needs\n"
