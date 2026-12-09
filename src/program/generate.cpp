@@ -7459,14 +7459,25 @@ int main(int argc, char** argv) {
                                     : ((tokens + 255) / 256) * 256;
         return std::min(max_chunk, rounded);
     };
-    // STRATA_PREFILL_EQUAL=1 (opt-in, PR #693): a segment of `tokens` reads in n = ceil(tokens / max_chunk) chunks of EQUAL
+    // STRATA_PREFILL_EQUAL (PR #693; ON by default since the A/B below, STRATA_PREFILL_EQUAL=0 turns it off): a segment of `tokens` reads in n = ceil(tokens / max_chunk) chunks of EQUAL
     // size (ceil(tokens / n) rounded up to 256) instead of full chunks and a short last one.  A chunk of
     // stream_all_min_tokens() or more streams every expert the GPU does not hold, whatever its length, so a prompt's cost
     // is its number of such chunks and equal chunks borrow no more slots than that count needs.  A last chunk below
     // stream_all_min_tokens() stays as it is (it moves only the experts its own tokens route to).  Used ONLY where a
     // segment's chunk is chosen (the serve lend, generate's prompt); `request_chunk` is unchanged because
-    // STRATA_SPLIT_SMALL_OWN uses it too.  The chunk geometry changes the rounding, so it is off by default.
-    static const bool equal_chunks = [] { const char* e = std::getenv("STRATA_PREFILL_EQUAL"); return e != nullptr && e[0] == '1'; }();
+    // STRATA_SPLIT_SMALL_OWN uses it too.  The chunk geometry changes the rounding, so the logits can differ in the last
+    // bits from full chunks and a short last one.  Measured (Swift Flash-Next RCO IQ3_XXS, RTX 4060 Ti, --prefill 16384, ~18k
+    // token prompts, 2 runs each): 951 / 941 tok/s without, 1053 / 1059 tok/s with (+11%), decode unchanged.
+    // Default ON only without the periodic prompt checkpoints: with them (--serve --prompt-cache-every, default 16384) the
+    // first full chunk ends AT the checkpoint, and equal chunks (2 x ~9k for an 18k prompt) move it away, so a second
+    // request that shares the first 16384 tokens but ends differently (subagents, the same context with another task)
+    // finds no checkpoint: 16384 cached tokens and 5.5 s vs 0 and 17 s, for 1.5 s (8-10 %) saved on a cold prompt.
+    // STRATA_PREFILL_EQUAL=1 forces it on, 0 off.
+    static const bool equal_chunks = [&] {
+        const char* e = std::getenv("STRATA_PREFILL_EQUAL");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        return !(o.serve && o.prompt_cache > 0 && o.prompt_cache_every > 0);
+    }();
     auto equal_chunk = [&](int64_t tokens, int64_t max_chunk) -> int64_t {
         const int64_t plain = request_chunk(tokens, max_chunk);
         if (!equal_chunks || tokens <= 0 || max_chunk <= 0) return plain;
@@ -15433,6 +15444,18 @@ int main(int argc, char** argv) {
                                      (unsigned long long) (ic.pf_dropped - ic_prev.pf_dropped),
                                      (double) (ic.crit_us - ic_prev.crit_us) / 1e3,
                                      (unsigned long long) (ic.crit_n - ic_prev.crit_n));
+                    if (src.io_prefetch()) {   // the look-ahead's hit rate by rank: used / read ahead (rank 0 = its best guess)
+                        std::string ranks;
+                        for (int r = 0; r < strata::core::FileExpertSource::IoCounters::kPfRanks; ++r) {
+                            const unsigned long long ah = ic.pf_rank_ahead[r] - ic_prev.pf_rank_ahead[r];
+                            const unsigned long long us = ic.pf_rank_used[r] - ic_prev.pf_rank_used[r];
+                            if (ah == 0 && us == 0) continue;
+                            char b[48];
+                            std::snprintf(b, sizeof(b), " r%d %llu/%llu", r, us, ah);
+                            ranks += b;
+                        }
+                        if (!ranks.empty()) std::fprintf(stderr, "; read-ahead used/read by rank:%s", ranks.c_str());
+                    }
                     if (src.io_prefetch() && src.gate_on())   // 149 STRATA_IO_PF_GATE: the decode's held share, the gate
                         std::fprintf(stderr, "; decode gate: cache room %.2f of the experts, read-ahead used %.0f%%, page cache "
                                              "held %.0f%% of the decode's reads (EWMA), %s, closed in %lld windows so far, %lld flips",
