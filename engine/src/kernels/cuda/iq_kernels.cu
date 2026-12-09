@@ -1997,7 +1997,7 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
 
 // 147-verify: row_dot_80_sub16 for two rows (a gate row and its up row) at once, both rows' weight loads of a step issued
 // before either is applied; each row's sums are row_dot_80_sub16's, in its order (the same bits).
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, int NITEMS = 80>
 __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                   int n, int t, float (&sa)[NC], float (&sb)[NC],
                                                   const uint32_t* __restrict__ s_grid = nullptr) {
@@ -2005,7 +2005,7 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
     using S = Split<TY>;
 #pragma unroll
     for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
-    for (int k = t; k < 80; k += 32) {
+    for (int k = t; k < NITEMS; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
         const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
@@ -3302,7 +3302,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 // of those columns.  Every value is the separate kernels': the dots are the same calls, gate and up are the same floats
 // (written to memory before), the product is rounded on its own as in swiglu_q8_1_entries_kernel, and q8_1_store is the
 // same.  It saves the gate/up round trip through memory and one launch per layer.
-template<int TG, bool STAGE_GRID>
+template<int TG, bool STAGE_GRID, int XB = 80>
 __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
@@ -3312,6 +3312,7 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
+    static_assert(XB == 80 || (XB == 64 && kSub64Gu<TG>), "native_gu_swiglu_kernel: XB = 64 is for the IQ gate/up types");
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
@@ -3330,26 +3331,26 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
             const int n = min(GRP_NC, e1 - e);
             float gv[GRP_NC], uv[GRP_NC];
             if (n == 1) {
-                const int off1[1] = { ent_tok[e] * 80 };
+                const int off1[1] = { ent_tok[e] * XB };
                 float a1[1], b1[1];
-                row_dot2_80_sub16<TG, 1, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off1, 1, t, a1, b1, s_grid);
+                row_dot2_80_sub16<TG, 1, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off1, 1, t, a1, b1, s_grid);
                 gv[0] = a1[0]; uv[0] = b1[0];
             } else if (n == 2) {
-                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
+                const int off2[2] = { ent_tok[e] * XB, ent_tok[e + 1] * XB };
                 float a2[2], b2[2];
-                row_dot2_80_sub16<TG, 2, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off2, 2, t, a2, b2, s_grid);
+                row_dot2_80_sub16<TG, 2, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off2, 2, t, a2, b2, s_grid);
 #pragma unroll
                 for (int c = 0; c < 2; ++c) { gv[c] = a2[c]; uv[c] = b2[c]; }
             } else if (n == 3) {
-                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
+                const int off3[3] = { ent_tok[e] * XB, ent_tok[e + 1] * XB, ent_tok[e + 2] * XB };
                 float a3[3], b3[3];
-                row_dot2_80_sub16<TG, 3, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off3, 3, t, a3, b3, s_grid);
+                row_dot2_80_sub16<TG, 3, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off3, 3, t, a3, b3, s_grid);
 #pragma unroll
                 for (int c = 0; c < 3; ++c) { gv[c] = a3[c]; uv[c] = b3[c]; }
             } else {
-                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
+                const int off4[4] = { ent_tok[e] * XB, ent_tok[e + 1] * XB, ent_tok[e + 2] * XB, ent_tok[e + 3] * XB };
                 float a4[4], b4[4];
-                row_dot2_80_sub16<TG, 4, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off4, 4, t, a4, b4, s_grid);
+                row_dot2_80_sub16<TG, 4, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off4, 4, t, a4, b4, s_grid);
 #pragma unroll
                 for (int c = 0; c < 4; ++c) { gv[c] = a4[c]; uv[c] = b4[c]; }
             }
@@ -4851,14 +4852,25 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
     if constexpr (!kSplit<TG>) {
         return false;
     } else {
-        if (g_old_kernels || split_off<TG>() || g_no_sub16_gu || L.had_block != 0 || L.n_embd != 2560 || L.n_ff % 32 != 0 || L.n_ff <= 0) return false;
+        if (g_old_kernels || split_off<TG>() || g_no_sub16_gu || L.had_block != 0 || L.n_ff % 32 != 0 || L.n_ff <= 0) return false;
+        const dim3 grid((unsigned) (L.n_ff / 32), (unsigned) gy);
+        bool stage = false;
+        if constexpr (kStageIqGrid<TG>) stage = g_stage_grid && !((TG == 18 || TG == 21) && !stage_tables_on()) && !(kTqType<TG> && !tq_stage_on());
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        // iq_sub64_on: the 64-call rows of n_embd 2048 (the same 32-column blocks, row_dot2_80_sub16's 64-dot form)
+        if constexpr (kSub64Gu<TG> && kStageIqGrid<TG>) {
+            if (iq_sub64_gu(L)) {
+                if (stage) native_gu_swiglu_kernel<TG, true, 64><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                else native_gu_swiglu_kernel<TG, false, 64><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                return true;
+            }
+        }
+#endif
+        if (L.n_embd != 2560) return false;
         // the 16-lane rows assume 80 dots a row (as launch_gu): the 256-value K-quants and the APR trellis types (TQ2_T /
         // TQK6 gate/up: qk 128, ipb 8) have 160 at n_embd 2560 and take launch_gu's full-warp multi kernel.  Gyro-S (TQK6
         // gate/up) went through here on every 12.0 card from 147-verify on: half of each gate/up row, looping answers.
         if ((L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80) return false;
-        const dim3 grid((unsigned) (L.n_ff / 32), (unsigned) gy);
-        bool stage = false;
-        if constexpr (kStageIqGrid<TG>) stage = g_stage_grid && !((TG == 18 || TG == 21) && !stage_tables_on()) && !(kTqType<TG> && !tq_stage_on());
         if constexpr (kStageIqGrid<TG>) {
             if (stage) native_gu_swiglu_kernel<TG, true><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
             else native_gu_swiglu_kernel<TG, false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
@@ -6873,7 +6885,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 // bitwise the separate kernels' hq, two launches fewer per call.
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
-template<int TG>
+template<int TG, bool NV64_SUB16 = false>
 __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -6924,7 +6936,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
             for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
         }
         __syncthreads();
-        if (kSplit<TG> && (nb * F::ipb == 80)) {
+        if (kSplit<TG> && ((nb * F::ipb == 80) || (NV64_SUB16 && nb * F::ipb == 64))) {
             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes (0 idle
             // lanes on k=64..79), halves shared activation reads, bitwise identical addition tree to warp_sum!
             const int sub = tid >> 4;
@@ -6941,8 +6953,12 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) off[j] = j * xb;
                         float s0[NTC], s1[NTC];
-                        row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
-                                                                      (const uint32_t*) sgrid);
+                        if (nb * F::ipb == 64)
+                            row_dot2_80_sub16<TG, NTC, true, kStageSplit, 64>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                                 (const uint32_t*) sgrid);
+                        else
+                            row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                          (const uint32_t*) sgrid);
                         if (t16 == 0) {
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) { res[j][i0] = s0[j]; res[j][i1] = s1[j]; }
@@ -7493,6 +7509,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        // iq_sub64_on: the IQ gate/up types' 64-call rows (n_embd 2048) as 16-lane row pairs (NV64_SUB16)
+        const bool sub64_fused = iq_sub64_gu(L);
+#define STRATA_FUSED_IQ(T) \
+    if (sub64_fused) native_gu_fused_kernel<T, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
+    else native_gu_fused_kernel<T><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
+#else
+#define STRATA_FUSED_IQ(T) native_gu_fused_kernel<T><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
+#endif
         switch (L.gu_type) {
             case 8:  native_gu_fused_kernel<8><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 10: native_gu_fused_kernel<10><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -7502,18 +7527,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: native_gu_fused_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
 #endif
-            case 16: native_gu_fused_kernel<16><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 17: native_gu_fused_kernel<17><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 18: native_gu_fused_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 19: native_gu_fused_kernel<19><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 16: STRATA_FUSED_IQ(16); break;
+            case 17: STRATA_FUSED_IQ(17); break;
+            case 18: STRATA_FUSED_IQ(18); break;
+            case 19: STRATA_FUSED_IQ(19); break;
             case 20: native_gu_fused_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 21: native_gu_fused_kernel<21><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 21: STRATA_FUSED_IQ(21); break;
             case 23: native_gu_fused_kernel<23><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 29: native_gu_fused_kernel<29><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 29: STRATA_FUSED_IQ(29); break;
             case 40: native_gu_fused_kernel<40><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 42: native_gu_fused_kernel<42><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            default: native_gu_fused_kernel<22><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            default: STRATA_FUSED_IQ(22); break;
         }
+#undef STRATA_FUSED_IQ
         check("native_expert_grouped/gu fused");
     }
 #endif
